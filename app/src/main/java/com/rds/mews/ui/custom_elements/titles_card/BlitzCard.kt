@@ -145,11 +145,9 @@ fun BlitzCard(
     val haptics = LocalHapticFeedback.current
 
     val filteredMediaUrls = remember(dynamicMediaUrls) {
-        dynamicMediaUrls?.filter {
-            (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank()
-        } ?: emptyList()
+        dynamicMediaUrls?.filter { (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank() }
     }
-    val hasMedia = filteredMediaUrls.isNotEmpty()
+    val hasMedia = filteredMediaUrls?.isNotEmpty() == true
 
     val maxCardWidth = (config.screenWidthDp - 36).dp
     val defaultWidth = if (hasMedia) maxCardWidth else (config.screenWidthDp * 0.7f).dp
@@ -207,7 +205,7 @@ fun BlitzCard(
     ) {
         BlitzCardInnerContent(
             title = title,
-            validMedia = filteredMediaUrls,
+            validMedia = filteredMediaUrls ?: emptyList(),
             clickedImageIndex = clickedImageIndex,
             currentImage = currentImage,
             isOverlayMode = false,

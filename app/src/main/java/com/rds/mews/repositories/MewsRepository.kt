@@ -13,8 +13,10 @@ import com.rds.mews.R
 import com.rds.mews.RSSHubAddressProvider
 import com.rds.mews.RssHubApiKeyProvider
 import com.rds.mews.core.NetworkMonitor
-import com.rds.mews.core.summarizer.NewsSummarizer
+import com.rds.mews.core.media.MediaUrlExtractor
+import com.rds.mews.core.media.PerceptualHashUtils
 import com.rds.mews.core.parser.SourceResolver
+import com.rds.mews.core.summarizer.NewsSummarizer
 import com.rds.mews.database.main.AppDatabase
 import com.rds.mews.core.summarizer.validateGeminiKey
 import com.rds.mews.core.text.TextCleaner
@@ -132,8 +134,17 @@ object MewsRepository {
     private val _showSummaryTooltip = MutableStateFlow(false)
     val showSummaryTooltip = _showSummaryTooltip.asStateFlow()
 
-    private val _tooltipChannel = Channel<TooltipOptions>(Channel.UNLIMITED)
-    val tooltipEvents = _tooltipChannel.receiveAsFlow()
+    private val _tooltipQueue = MutableStateFlow<List<TooltipOptions>>(emptyList())
+    val tooltipQueue = _tooltipQueue.asStateFlow()
+    val tooltipEvents: Flow<TooltipOptions> = _tooltipQueue.mapNotNull { it.firstOrNull() }
+
+    private val tooltipQueueLock = Any()
+
+    private val TooltipOptions.isServerError: Boolean
+        get() = this is TooltipOptions.ServerUnavailable || this is TooltipOptions.ServerFeedLag
+
+    private val TooltipOptions.isNetworkStatus: Boolean
+        get() = this is TooltipOptions.IsOffline || this is TooltipOptions.IsOnline
 
     const val CURRENT_THEME = "current_theme"
     const val IS_MONET = "is_monet"
@@ -347,20 +358,22 @@ object MewsRepository {
                             val parent = titleDao.getParentTitle(entity.id)
                             val child = titleDao.getChildTitle(entity.id)
                             val depth = calculateDepth(entity)
-                            val mediaUrlsList = messagesList.flatMap { message ->
+                            val rawMediaList = messagesList.flatMap { message ->
                                 message.mediaUrls.map { url ->
                                     MediaWithSource(
-                                    mediaLink = url,
-                                    message = Message(
-                                        id = message.id,
-                                        time = message.pubTime,
-                                        link = message.link,
-                                        source = getSource(message.sourceId),
-                                        originalText = "",
-                                        cleanText = ""
+                                        mediaLink = url,
+                                        message = Message(
+                                            id = message.id,
+                                            time = message.pubTime,
+                                            link = message.link,
+                                            source = getSource(message.sourceId),
+                                            originalText = "",
+                                            cleanText = ""
+                                        )
                                     )
-                                ) }
-                            }.distinct()
+                                }
+                            }
+                            val mediaUrlsList = MediaUrlExtractor.deduplicateMediaWithSource(rawMediaList)
 
                             Title(
                                 id = entity.id,
@@ -973,7 +986,33 @@ object MewsRepository {
 
     fun setTooltipState(value: TooltipOptions) {
         if (value == TooltipOptions.Default) return
-        _tooltipChannel.trySend(value)
+
+        synchronized(tooltipQueueLock) {
+            if (::isOnline.isInitialized && isOnline.value == false && value.isServerError) {
+                return
+            }
+
+            val currentList = _tooltipQueue.value.toMutableList()
+
+            if (value.isServerError) {
+                currentList.removeAll { it.isServerError }
+            }
+
+            if (value.isNetworkStatus) {
+                currentList.removeAll { it.isNetworkStatus }
+            }
+
+            currentList.add(value)
+            _tooltipQueue.value = currentList
+        }
+    }
+
+    fun consumeTooltip(value: TooltipOptions) {
+        synchronized(tooltipQueueLock) {
+            val currentList = _tooltipQueue.value.toMutableList()
+            currentList.remove(value)
+            _tooltipQueue.value = currentList
+        }
     }
 
     suspend fun checkHubHealth(): Boolean {
@@ -1192,7 +1231,8 @@ object MewsRepository {
                 try {
                     val scraped = scraper.scrapeEmbedMedia(message.link)
                     if (scraped.isNotEmpty()) {
-                        scraped.forEach { url -> result.add(MediaWithSource(url, message)) }
+                        val deduped = MediaUrlExtractor.deduplicateUrls(scraped)
+                        deduped.forEach { url -> result.add(MediaWithSource(url, message)) }
                     }
                 } catch (_: Exception) {}
             }
@@ -1204,15 +1244,67 @@ object MewsRepository {
                     try {
                         val pageDetails = com.rds.mews.core.parser.HtmlExtractorFallback.fetchPageDetails(getAppContext(), message.link, httpClient)
                         if (pageDetails != null && pageDetails.mediaUrls.isNotEmpty()) {
-                            messageDao.updateMediaUrls(message.id, pageDetails.mediaUrls)
-                            pageDetails.mediaUrls.forEach { url -> result.add(MediaWithSource(url, message)) }
+                            val mediaUrls = pageDetails.mediaUrls
+                            messageDao.updateMediaUrls(message.id, mediaUrls)
+                            mediaUrls.forEach { url -> result.add(MediaWithSource(url, message)) }
                         }
                     } catch (_: Exception) {}
                 }
             }
         }
 
-        result
+        val dedupedUrlMedia = MediaUrlExtractor.deduplicateMediaWithSource(result)
+        deduplicateMediaWithDHash(dedupedUrlMedia)
+    }
+
+    suspend fun fetchSampledHistoricalMediaForSource(sourceId: Long): List<List<String>> = withContext(Dispatchers.IO) {
+        val messages = messageDao.getMediaMessagesForSource(sourceId)
+        if (messages.isEmpty()) return@withContext emptyList()
+        if (messages.size <= 10) {
+            return@withContext messages.map { it.mediaUrls }
+        }
+
+        val minTime = messages.minOfOrNull { it.pubTime } ?: 0L
+        val maxTime = messages.maxOfOrNull { it.pubTime } ?: 0L
+        val timeSpan = maxTime - minTime
+
+        if (timeSpan <= 0L) {
+            return@withContext messages.take(10).map { it.mediaUrls }
+        }
+
+        val bucketDuration = timeSpan.toDouble() / 10.0
+        val sampled = mutableListOf<List<String>>()
+        val usedMessageIds = mutableSetOf<Long>()
+
+        for (i in 0 until 10) {
+            val targetTime = minTime + (i * bucketDuration) + (bucketDuration / 2.0)
+            val closestMessage = messages
+                .filterNot { it.id in usedMessageIds }
+                .minByOrNull { kotlin.math.abs(it.pubTime - targetTime) }
+
+            if (closestMessage != null) {
+                usedMessageIds.add(closestMessage.id)
+                sampled.add(closestMessage.mediaUrls)
+            }
+        }
+
+        if (sampled.isEmpty()) {
+            messages.take(10).map { it.mediaUrls }
+        } else {
+            sampled
+        }
+    }
+
+    suspend fun deduplicateMediaWithDHash(
+        items: List<MediaWithSource>,
+        sourceOccurrenceMap: Map<Long, Int> = emptyMap()
+    ): List<MediaWithSource> = withContext(Dispatchers.IO) {
+        com.rds.mews.core.media.MediaDeduplicator.filterAndDeduplicateMedia(
+            context = getAppContext(),
+            items = items,
+            sourceOccurrenceInHighlighted = sourceOccurrenceMap,
+            fetchSampledHistoricalMedia = { sourceId -> fetchSampledHistoricalMediaForSource(sourceId) }
+        )
     }
 
     private fun formatWebsiteUrl(url: String): String {

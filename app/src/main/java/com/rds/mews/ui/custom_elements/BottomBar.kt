@@ -52,7 +52,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,13 +63,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -82,8 +79,8 @@ import com.rds.mews.R
 import com.rds.mews.localcore.TooltipOptions
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.ui.theme.Shapes
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -98,7 +95,8 @@ sealed class TabScreen(@StringRes val titleResId: Int, val icon: ImageVector) {
 private data class TooltipMessage(
     @StringRes @PluralsRes val textRes: Int,
     val durationMs: Long = 3000L,
-    val additionalInt: Int? = null
+    val additionalInt: Int? = null,
+    val additionalString: String? = null
 )
 
 @SuppressLint("UseOfNonLambdaOffsetOverload")
@@ -115,7 +113,6 @@ fun MyBottomBar(
     isBlitzActive: Boolean = false,
     tooltipEvents: Flow<TooltipOptions>,
 ) {
-    val tooltipChannel = remember { Channel<TooltipMessage>(Channel.UNLIMITED) }
     var currentTooltipMessage by remember { mutableStateOf<TooltipMessage?>(null) }
 
     val tabs = remember { listOf(TabScreen.Sources, TabScreen.Titles, TabScreen.Settings) }
@@ -165,7 +162,7 @@ fun MyBottomBar(
     val tabStretch = remember { Animatable(0f) }
     val tooltipReveal = remember { Animatable(0f) }
 
-    val showTooltip: suspend CoroutineScope.() -> Unit = {
+    suspend fun showTooltip() = coroutineScope {
         tabStretch.animateTo(1f, tween(150, easing = FastOutSlowInEasing))
         launch {
             tabStretch.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow))
@@ -175,7 +172,7 @@ fun MyBottomBar(
         }
     }
 
-    val hideTooltip: suspend CoroutineScope.() -> Unit = {
+    suspend fun hideTooltip() = coroutineScope {
         launch {
             tabStretch.animateTo(1f, tween(150, easing = FastOutSlowInEasing))
             tabStretch.animateTo(0f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium))
@@ -185,46 +182,48 @@ fun MyBottomBar(
         }
     }
 
-    LaunchedEffect(Unit) {
-        for (message in tooltipChannel) {
+    LaunchedEffect(tooltipEvents) {
+        val scope = this
+        var delayJob: Job? = null
+
+        tooltipEvents.collect { option ->
+            val message = when (option) {
+                TooltipOptions.IsOnline -> TooltipMessage(R.string.tooltip_network_restored, option.duration)
+                TooltipOptions.IsOffline -> TooltipMessage(R.string.tooltip_no_network, option.duration)
+                TooltipOptions.SummaryTooltip -> TooltipMessage(R.string.summary_tooltip, option.duration)
+                TooltipOptions.BlitzTooltip -> TooltipMessage(R.string.tabscreen_tooltip_blitz, option.duration)
+                TooltipOptions.DefaultKeyTooltip -> TooltipMessage(R.string.default_api_key_tooltip, option.duration)
+                is TooltipOptions.MessageQuantity -> TooltipMessage(
+                    textRes = R.plurals.message_quantity_tooltip,
+                    durationMs = option.duration,
+                    additionalInt = option.count
+                )
+                TooltipOptions.ServerUnavailable -> TooltipMessage(R.string.tooltip_server_unavailable, option.duration)
+                is TooltipOptions.ServerFeedLag -> TooltipMessage(
+                    textRes = R.string.tooltip_server_feed_lag,
+                    durationMs = option.duration,
+                    additionalString = option.sourceName
+                )
+                TooltipOptions.Default -> null
+            } ?: run {
+                MewsRepository.consumeTooltip(option)
+                return@collect
+            }
+
             currentTooltipMessage = message
             showTooltip()
-            delay(message.durationMs.milliseconds)
+
+            delayJob?.cancel()
+            val job = scope.launch {
+                delay(message.durationMs.milliseconds)
+            }
+            delayJob = job
+            job.join()
+
             hideTooltip()
             delay(200.milliseconds)
-        }
-    }
-
-    LaunchedEffect(tooltipEvents) {
-        tooltipEvents.collect { option ->
-            when (option) {
-                TooltipOptions.IsOnline -> tooltipChannel.send(
-                    TooltipMessage(R.string.tooltip_network_restored, option.duration)
-                )
-                TooltipOptions.IsOffline -> tooltipChannel.send(
-                    TooltipMessage(R.string.tooltip_no_network, option.duration)
-                )
-                TooltipOptions.SummaryTooltip -> tooltipChannel.send(
-                    TooltipMessage(R.string.summary_tooltip, option.duration)
-                )
-                TooltipOptions.BlitzTooltip -> tooltipChannel.send(
-                    TooltipMessage(R.string.tabscreen_tooltip_blitz, option.duration)
-                )
-                TooltipOptions.DefaultKeyTooltip -> tooltipChannel.send(
-                    TooltipMessage(R.string.default_api_key_tooltip, option.duration)
-                )
-                is TooltipOptions.MessageQuantity -> tooltipChannel.send(
-                    TooltipMessage(
-                        textRes = R.plurals.message_quantity_tooltip,
-                        durationMs = option.duration,
-                        additionalInt = option.count
-                    )
-                )
-                TooltipOptions.ServerUnavailable -> tooltipChannel.send(
-                    TooltipMessage(R.string.tooltip_server_unavailable, option.duration)
-                )
-                TooltipOptions.Default -> Unit
-            }
+            currentTooltipMessage = null
+            MewsRepository.consumeTooltip(option)
         }
     }
 
@@ -247,14 +246,17 @@ fun MyBottomBar(
         ) {
             val currentMessage = currentTooltipMessage
             if (currentMessage != null) {
-                val tooltipText = if (currentMessage.additionalInt != null) {
-                    pluralStringResource(
+                val tooltipText = when {
+                    currentMessage.additionalInt != null -> pluralStringResource(
                         id = currentMessage.textRes,
                         count = currentMessage.additionalInt,
                         currentMessage.additionalInt
                     )
-                } else {
-                    stringResource(id = currentMessage.textRes)
+                    currentMessage.additionalString != null -> stringResource(
+                        id = currentMessage.textRes,
+                        currentMessage.additionalString
+                    )
+                    else -> stringResource(id = currentMessage.textRes)
                 }
 
                 TextTooltip(

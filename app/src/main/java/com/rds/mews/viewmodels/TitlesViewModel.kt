@@ -21,7 +21,8 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.rds.mews.MainActivity
 import com.rds.mews.R
-import com.rds.mews.core.parser.MediaUrlExtractor
+import com.rds.mews.core.media.MediaUrlExtractor
+import com.rds.mews.core.media.PerceptualHashUtils
 import com.rds.mews.localcore.MediaWithSource
 import com.rds.mews.localcore.SourceMessages
 import com.rds.mews.localcore.SummarizationResult
@@ -39,7 +40,6 @@ import com.rds.mews.localcore.requestNotificationPermission
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.settings_manager.SummarizationErrorType
 import com.rds.mews.ui.custom_elements.image_viewer.SharedVideoPlayerController
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
@@ -56,7 +56,6 @@ import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -523,39 +522,64 @@ class TitlesViewModel(
         val alreadyLoaded = currentMedia != null && !_failedMediaTitleIds.value.contains(titleId)
 
         val mediaObjects = targetTitle.mediaUrls
-        val validOriginals = mediaObjects.map { media ->
-            MediaWithSource(
-                mediaLink = MediaUrlExtractor.resolveMediaUrl(media.message?.link.orEmpty(), media.mediaLink),
-                message = media.message
-            )
-        }.filter { it.mediaLink.isNotBlank() }.distinctBy { it.mediaLink }
+        val validOriginals = MediaUrlExtractor.deduplicateMediaWithSource(
+            mediaObjects.map { media ->
+                MediaWithSource(
+                    mediaLink = MediaUrlExtractor.resolveMediaUrl(media.message?.link.orEmpty(), media.mediaLink),
+                    message = media.message
+                )
+            }.filter { it.mediaLink.isNotBlank() }
+        )
 
         if (!fromZero && alreadyLoaded) {
             return
         }
 
-        val messagesNeedingScrape = allMessages.filter { msg ->
-            validOriginals.none { it.message?.id == msg.id }
+        val messagesNeedingScrape = if (validOriginals.isNotEmpty()) {
+            emptyList()
+        } else {
+            allMessages.filter { msg -> msg.link.isNotBlank() }
         }
 
+        val sourceOccurrenceMap = _titles.value.flatMap { title ->
+            _titleCardStates.value.find { it.id == title.id }?.sources?.mapNotNull { it.source?.id } ?: emptyList()
+        }.groupingBy { it }.eachCount()
+
         if (messagesNeedingScrape.isEmpty()) {
-            _dynamicMediaUrls.update { it + (titleId to validOriginals) }
-            _failedMediaTitleIds.update { it - titleId }
+            viewModelScope.launch {
+                val deduped = try {
+                    repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
+                } catch (_: Exception) {
+                    validOriginals
+                }
+                _dynamicMediaUrls.update { it + (titleId to deduped) }
+                _failedMediaTitleIds.update { it - titleId }
+            }
             return
         }
 
         viewModelScope.launch {
             try {
                 val scraped = repository.fetchAndCacheMediaForMessages(messagesNeedingScrape)
-                val combined = (validOriginals + scraped).distinctBy { it.mediaLink }
+                val combined = MediaUrlExtractor.deduplicateMediaWithSource(validOriginals + scraped)
+                val dedupedCombined = try {
+                    repository.deduplicateMediaWithDHash(combined, sourceOccurrenceMap)
+                } catch (_: Exception) {
+                    combined
+                }
                 _dynamicMediaUrls.update { currentMap ->
-                    currentMap + (titleId to combined)
+                    currentMap + (titleId to dedupedCombined)
                 }
                 _failedMediaTitleIds.update { it - titleId }
             } catch (_: Exception) {
+                val dedupedFallback = try {
+                    repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
+                } catch (_: Exception) {
+                    validOriginals
+                }
                 _dynamicMediaUrls.update { currentMap ->
                     if (!currentMap.containsKey(titleId)) {
-                        currentMap + (titleId to validOriginals)
+                        currentMap + (titleId to dedupedFallback)
                     } else {
                         currentMap
                     }

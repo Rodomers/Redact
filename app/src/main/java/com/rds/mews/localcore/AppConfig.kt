@@ -246,4 +246,10 @@ sealed class TooltipOptions(val id: Int, val duration: Long) {
     @Serializable
     @SerialName("SERVER_UNAVAILABLE")
     data object ServerUnavailable : TooltipOptions(7, 5000)
+
+    @Serializable
+    @SerialName("SERVER_FEED_LAG")
+    data class ServerFeedLag(
+        val sourceName: String
+    ) : TooltipOptions(8, 5000)
 }

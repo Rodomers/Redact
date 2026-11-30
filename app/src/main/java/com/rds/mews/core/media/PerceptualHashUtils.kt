@@ -1,8 +1,9 @@
-package com.rds.mews.core.parser
+package com.rds.mews.core.media
 
 import android.graphics.Bitmap
 import androidx.annotation.WorkerThread
 import androidx.core.graphics.scale
+import kotlin.math.abs
 
 object PerceptualHashUtils {
 
@@ -47,7 +48,15 @@ object PerceptualHashUtils {
         return java.lang.Long.bitCount(hash1 xor hash2)
     }
 
-    fun isVisuallySimilar(hash1: Long, hash2: Long, threshold: Int = 8): Boolean {
+    fun isVisuallySimilar(hash1: Long, hash2: Long, threshold: Int = 2): Boolean {
         return hammingDistance(hash1, hash2) <= threshold
+    }
+
+    fun isSquareOrNearSquare(width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        val maxDim = maxOf(width, height).toFloat()
+        val minDim = minOf(width, height).toFloat()
+        val ratio = minDim / maxDim
+        return ratio >= 0.85f || (minDim >= 100f && abs(width - height) <= 30)
     }
 }

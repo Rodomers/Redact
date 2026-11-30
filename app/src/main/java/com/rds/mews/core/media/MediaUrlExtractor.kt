@@ -1,5 +1,6 @@
-package com.rds.mews.core.parser
+package com.rds.mews.core.media
 
+import com.rds.mews.localcore.MediaWithSource
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -8,7 +9,7 @@ import java.util.Locale
 object MediaUrlExtractor {
 
     private val MEDIA_EXTENSIONS = setOf(
-        "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg",
+        "jpg", "jpeg", "png", "gif", "webp", "bmp",
         "mp4", "webm", "mkv", "mov", "m4v", "3gp", "m3u8", "ts"
     )
 
@@ -37,7 +38,8 @@ object MediaUrlExtractor {
             }
         } catch (_: Exception) {
             if (baseUrl.startsWith("http", ignoreCase = true)) {
-                val host = baseUrl.substringBefore("/", baseUrl).substringBefore("?")
+                val host = Regex("""^(https?://[^/?#]+)""", RegexOption.IGNORE_CASE)
+                    .find(baseUrl)?.value ?: baseUrl
                 if (trimmed.startsWith("/")) "$host$trimmed" else "$host/$trimmed"
             } else {
                 ""
@@ -48,6 +50,7 @@ object MediaUrlExtractor {
     fun isMediaEnclosure(type: String, url: String): Boolean {
         if (url.isBlank()) return false
         val lowerType = type.lowercase(Locale.ROOT)
+        if (lowerType.contains("svg")) return false
         if (lowerType.startsWith("image/") || lowerType.startsWith("video/")) {
             return true
         }
@@ -57,7 +60,11 @@ object MediaUrlExtractor {
     }
 
     private val HAS_RESIZE_SUFFIX_REGEX = Regex("""-\d{2,4}x\d{2,4}\.""", RegexOption.IGNORE_CASE)
-    private val DISCARD_QUERY_PARAMS = setOf("w", "h", "width", "height", "resize", "fit", "crop", "quality", "q", "ssl", "size")
+    private val DISCARD_QUERY_PARAMS = setOf(
+        "w", "h", "width", "height", "resize", "fit", "crop", "quality", "q", "ssl", "size",
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+        "ref", "t", "token", "fbclid", "amp"
+    )
 
     fun getCanonicalKey(url: String): String {
         if (url.isBlank()) return ""
@@ -107,6 +114,35 @@ object MediaUrlExtractor {
                 score
             } ?: candidateUrls.first()
             result.add(bestUrl)
+        }
+
+        return result
+    }
+
+    fun deduplicateMediaWithSource(items: List<MediaWithSource>): List<MediaWithSource> {
+        if (items.isEmpty()) return emptyList()
+        val groups = LinkedHashMap<String, MutableList<MediaWithSource>>()
+
+        for (item in items) {
+            val resolvedUrl = resolveMediaUrl(item.message?.link.orEmpty(), item.mediaLink)
+            if (resolvedUrl.isBlank()) continue
+            val key = getCanonicalKey(resolvedUrl)
+            if (key.isNotBlank()) {
+                groups.getOrPut(key) { mutableListOf() }.add(item.copy(mediaLink = resolvedUrl))
+            }
+        }
+
+        val result = mutableListOf<MediaWithSource>()
+        for ((_, candidateItems) in groups) {
+            val bestItem = candidateItems.maxByOrNull { item ->
+                val url = item.mediaLink
+                var score = 0
+                if (url.startsWith("https://", ignoreCase = true)) score += 100
+                if (!url.contains(HAS_RESIZE_SUFFIX_REGEX)) score += 200
+                if (!url.contains("?")) score += 10
+                score
+            } ?: candidateItems.first()
+            result.add(bestItem)
         }
 
         return result
@@ -165,6 +201,7 @@ object MediaUrlExtractor {
 
     private fun isFilterableMedia(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
+        if (lower.endsWith(".svg") || lower.contains(".svg?") || lower.contains(".svg#")) return false
         return !(lower.contains("1x1") || lower.contains("pixel.gif") || lower.contains("spacer.gif") || lower.contains("blank.gif"))
     }
 }

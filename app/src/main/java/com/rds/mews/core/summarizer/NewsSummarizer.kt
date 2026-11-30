@@ -163,7 +163,6 @@ class NewsSummarizer(private val llm: LLMClient) {
             if (isExtracting && remainingIds.isEmpty() && currentState.stagedRawTopics.isEmpty()) {
                 val target = if (adaptive) MewsRepository.getTargetWindowTimeMark() else System.currentTimeMillis() - messageSeconds * 1000L
                 val msgs = MewsRepository.getUniqueMessagesList(target)
-                MewsRepository.setTooltipState(TooltipOptions.MessageQuantity(msgs.size))
                 Log.d(TAG, "[INIT] Fetched unique messages: ${msgs.size}, target time: $target")
 
                 val processedMessageIds = try { MewsRepository.getAllUsedMessageIds(targetMs = target) } catch (_: Exception) { emptySet() }
@@ -184,6 +183,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                     return SummarizationResult.Failure(SummarizationErrorType.NO_NEWS_TO_ANALYZE)
                 }
 
+                MewsRepository.setTooltipState(TooltipOptions.MessageQuantity(remainingIds.size))
+
                 stateManager.updateState {
                     it.copy(
                         remainingMessageIds = remainingIds,
@@ -191,6 +192,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                         timemark = System.currentTimeMillis()
                     )
                 }
+            } else if (isExtracting && remainingIds.isNotEmpty()) {
+                MewsRepository.setTooltipState(TooltipOptions.MessageQuantity(remainingIds.size))
             }
 
             baseProgress = try { MewsRepository.updatingProgress.first() } catch(_: Exception) { 0f }

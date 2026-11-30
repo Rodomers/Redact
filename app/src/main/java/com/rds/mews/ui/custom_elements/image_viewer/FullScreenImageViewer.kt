@@ -904,13 +904,27 @@ fun FullScreenImageViewer(
                                     }
                                 }
 
+                                val pageOffset = fullScreenPagerState.currentPage + fullScreenPagerState.currentPageOffsetFraction
+                                val sourceTranslationX = (pageIndex - pageOffset) * screenWidth
+
+                                val floorIndex = kotlin.math.floor(pageOffset.toDouble()).toInt().coerceIn(0, dynamicMediaUrls.size - 1)
+                                val ceilIndex = (floorIndex + 1).coerceAtMost(dynamicMediaUrls.size - 1)
+                                val fraction = (pageOffset - floorIndex).coerceIn(0f, 1f)
+
+                                val floorIsVideo = isVideoUrl(dynamicMediaUrls.getOrNull(floorIndex)?.mediaLink.orEmpty())
+                                val ceilIsVideo = isVideoUrl(dynamicMediaUrls.getOrNull(ceilIndex)?.mediaLink.orEmpty())
+
+                                val isSameTypeTransition = (floorIsVideo == ceilIsVideo)
+
+                                val (staticTranslationX, staticAlpha) = if (isSameTypeTransition && isPageVideo == floorIsVideo) {
+                                    val alphaVal = if (pageIndex == floorIndex) (1f - fraction) else if (pageIndex == ceilIndex) fraction else 0f
+                                    0f to alphaVal
+                                } else {
+                                    sourceTranslationX to 1f
+                                }
+
                                 Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .graphicsLayer {
-                                            val pageOffset = fullScreenPagerState.currentPage + fullScreenPagerState.currentPageOffsetFraction
-                                            translationX = (pageIndex - pageOffset) * screenWidth
-                                        }
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
                                     if (isPageVideo) {
                                         val isBoundVideoPage = videoPlayerState.activeTitleId == activeTitleId &&
@@ -928,7 +942,12 @@ fun FullScreenImageViewer(
                                             verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
                                             Row(
-                                                modifier = Modifier.fillMaxWidth(),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .graphicsLayer {
+                                                        translationX = staticTranslationX
+                                                        alpha = staticAlpha
+                                                    },
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
@@ -1043,13 +1062,20 @@ fun FullScreenImageViewer(
                                                         defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
                                                         shape = Shapes.large,
                                                         textColor = MaterialTheme.colorScheme.onSurface,
-                                                        maxLines = 1
+                                                        maxLines = 1,
+                                                        modifier = Modifier.graphicsLayer {
+                                                            translationX = sourceTranslationX
+                                                        }
                                                     )
                                                 }
 
                                                 DynamicPagerIndicator(
                                                     currentPage = pageIndex,
-                                                    pageCount = dynamicMediaUrls.size
+                                                    pageCount = dynamicMediaUrls.size,
+                                                    modifier = Modifier.graphicsLayer {
+                                                        translationX = staticTranslationX
+                                                        alpha = staticAlpha
+                                                    }
                                                 )
                                             }
                                         }
@@ -1075,7 +1101,11 @@ fun FullScreenImageViewer(
                                                     ),
                                                     defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
                                                     shape = Shapes.large,
-                                                    modifier = Modifier.padding(horizontal = 48.dp),
+                                                    modifier = Modifier
+                                                        .padding(horizontal = 48.dp)
+                                                        .graphicsLayer {
+                                                            translationX = sourceTranslationX
+                                                        },
                                                     textColor = MaterialTheme.colorScheme.onSurface
                                                 )
 
@@ -1095,6 +1125,10 @@ fun FullScreenImageViewer(
                                                     modifier = Modifier
                                                         .align(Alignment.CenterEnd)
                                                         .size(36.dp)
+                                                        .graphicsLayer {
+                                                            translationX = staticTranslationX
+                                                            alpha = staticAlpha
+                                                        }
                                                         .onGloballyPositioned { coordinates ->
                                                             menuButtonCoordinates = coordinates
                                                             if (isActivePage) {
@@ -1116,7 +1150,11 @@ fun FullScreenImageViewer(
 
                                                 DynamicPagerIndicator(
                                                     currentPage = pageIndex,
-                                                    pageCount = dynamicMediaUrls.size
+                                                    pageCount = dynamicMediaUrls.size,
+                                                    modifier = Modifier.graphicsLayer {
+                                                        translationX = staticTranslationX
+                                                        alpha = staticAlpha
+                                                    }
                                                 )
                                             }
                                         }

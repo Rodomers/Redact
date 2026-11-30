@@ -1,11 +1,15 @@
 package com.rds.mews.core
 
+import android.util.Log
 import com.rds.mews.core.parser.MinifluxEntry
-import java.util.UUID
+import com.rds.mews.database.main.SourceEntity
+import com.rds.mews.localcore.TooltipOptions
+import com.rds.mews.repositories.MewsRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
-import com.rds.mews.repositories.MewsRepository
+import java.util.UUID
 
 class TelegramRssClient(private val enableProxy: Boolean = false) {
 
@@ -16,7 +20,11 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         val description: String
     )
 
-    private suspend fun fetchChannelMessages(channelUrl: String, lastSyncTimeMs: Long = 0L): List<RssItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchChannelMessages(
+        channelUrl: String,
+        lastSyncTimeMs: Long = 0L,
+        maxPagesLimit: Int = 30
+    ): List<RssItem> = withContext(Dispatchers.IO) {
         val cleanBaseUrl = when {
             channelUrl.contains("/s/") -> channelUrl.substringBefore("?")
             channelUrl.startsWith("http") -> {
@@ -32,80 +40,50 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         val seenLinks = mutableSetOf<String>()
         var currentUrl = cleanBaseUrl
         var pageCount = 0
-        val maxPages = 15
 
-        while (pageCount < maxPages) {
+        while (pageCount < maxPagesLimit) {
             pageCount++
             val html = downloadHtml(currentUrl)
             if (html.isBlank()) break
 
-            val messageBlockRegex = Regex(
-                """<div class="tgme_widget_message_wrap.*?</div>\s*</div>""",
-                setOf(RegexOption.DOT_MATCHES_ALL)
-            )
-
-            val blocks = messageBlockRegex.findAll(html).toList()
-            if (blocks.isEmpty()) break
+            val doc = Jsoup.parse(html, currentUrl)
+            val messageElements = doc.select(".tgme_widget_message")
+            if (messageElements.isEmpty()) break
 
             var pageAddedCount = 0
             var minPostIdOnPage: Long? = null
             var reachedLastSync = false
 
-            for (block in blocks) {
-                val blockHtml = block.value
-
-                val dataPost = Regex("""data-post="([^"]+)"""")
-                    .find(blockHtml)
-                    ?.groupValues?.get(1)
-                    ?: ""
-
+            for (msgEl in messageElements) {
+                val dataPost = msgEl.attr("data-post")
                 val postIdNum = dataPost.split("/").lastOrNull()?.toLongOrNull()
                 if (postIdNum != null) {
                     minPostIdOnPage = if (minPostIdOnPage == null) postIdNum else minOf(minPostIdOnPage, postIdNum)
                 }
 
                 val messageUrl = when {
-                    dataPost.isNotEmpty() -> "https://t.me/$dataPost"
-                    else -> {
-                        val href = Regex("""<a\s+class="tgme_widget_message_date"[^>]*href="([^"]+)"""",
-                            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-                        ).find(blockHtml)?.groupValues?.get(1).orEmpty()
-
-                        when {
-                            href.startsWith("http") -> href
-                            href.isNotEmpty()       -> "https://t.me$href"
-                            else                    -> ""
-                        }
+                    dataPost.isNotBlank() -> "https://t.me/$dataPost"
+                    else -> msgEl.selectFirst("a.tgme_widget_message_date")?.absUrl("href").orEmpty().ifBlank {
+                        msgEl.selectFirst("a.tgme_widget_message_date")?.attr("href").orEmpty()
                     }
                 }
 
                 if (messageUrl.isBlank() || seenLinks.contains(messageUrl)) continue
 
-                val datetime = Regex("""<time[^>]*\sdatetime="([^"]+)"""",
-                    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-                ).find(blockHtml)?.groupValues?.get(1).orEmpty()
+                val timeEl = msgEl.selectFirst("time[datetime]")
+                val datetime = timeEl?.attr("datetime").orEmpty()
+                val msgTime = if (datetime.isNotBlank()) parseIsoDate(datetime) else 0L
 
-                if (lastSyncTimeMs > 0L && datetime.isNotBlank()) {
-                    val msgTime = parseIsoDate(datetime)
-                    if (msgTime in 1..lastSyncTimeMs) {
-                        reachedLastSync = true
-                    }
+                if (lastSyncTimeMs > 0L && msgTime in 1..lastSyncTimeMs) {
+                    reachedLastSync = true
+                    continue
                 }
 
-                val textRaw = Regex(
-                    """<div class="tgme_widget_message_text[^"]*?"[^>]*>(.*?)</div>""",
-                    RegexOption.DOT_MATCHES_ALL
-                ).find(blockHtml)?.groupValues?.get(1)
-                    ?: Regex(
-                        """<div class="media_supported_cont">.*?<div class="tgme_widget_message_text[^"]*?"[^>]*>(.*?)</div>""",
-                        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-                    ).find(blockHtml)?.groupValues?.get(1)
-                    ?: ""
-
-                val text = stripHtml(textRaw).trim()
-                val title = if (text.length > 30) text.substring(0, text.length / 3) + "..." else text
+                val textEl = msgEl.selectFirst(".tgme_widget_message_text")
+                val text = textEl?.text()?.trim().orEmpty()
 
                 if (text.isNotEmpty()) {
+                    val title = if (text.length > 50) text.substring(0, 47) + "..." else text
                     seenLinks.add(messageUrl)
                     messages.add(RssItem(title, messageUrl, datetime, text))
                     pageAddedCount++
@@ -124,34 +102,45 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         return try {
             java.time.ZonedDateTime.parse(isoStr, java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME).toInstant().toEpochMilli()
         } catch (_: Exception) {
-            0L
+            try {
+                java.time.Instant.parse(isoStr).toEpochMilli()
+            } catch (_: Exception) {
+                0L
+            }
         }
     }
 
     private suspend fun downloadHtml(url: String): String = withContext(Dispatchers.IO) {
-        val httpClient = SharedHttpClient.createInstance(
-            MewsRepository.HUB_ADDRESS,
-            MewsRepository.SERVER_KEY,
-            enableProxy
-        )
-        try {
-            val response = httpClient.get(url)
-            if (response.status in 200..299) response.body else ""
-        } catch (e: Exception) {
-            ""
-        } finally {
-            httpClient.close()
-        }
-    }
+        var attempt = 0
+        val maxAttempts = 5
+        var backoffMs = 1000L
+        val maxBackoffMs = 10000L
 
-    private fun stripHtml(input: String): String {
-        return input.replace(Regex("<.*?>"), "")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&#036;", "$")
+        while (attempt < maxAttempts) {
+            attempt++
+            try {
+                SharedHttpClient.createInstance(
+                    MewsRepository.HUB_ADDRESS,
+                    MewsRepository.SERVER_KEY,
+                    enableProxy
+                ).use { httpClient ->
+                    val response = httpClient.get(url)
+                    if (response.status in 200..299 && response.body.isNotBlank()) {
+                        return@withContext response.body
+                    } else {
+                        Log.w("TelegramRssClient", "HTTP ${response.status} downloading $url (attempt $attempt/$maxAttempts)")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("TelegramRssClient", "Attempt $attempt/$maxAttempts failed downloading $url: ${e.javaClass.simpleName} (${e.message})")
+            }
+
+            if (attempt < maxAttempts) {
+                delay(backoffMs)
+                backoffMs = minOf(backoffMs * 2, maxBackoffMs)
+            }
+        }
+        return@withContext ""
     }
 
     suspend fun buildRss(channelUrl: String, feedId: Long, lastSyncTimeMs: Long = 0L): List<MinifluxEntry> = withContext(Dispatchers.IO) {
@@ -169,6 +158,59 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         }
     }
 
+    /**
+     * Выполняет аудит отставания серверной ленты Miniflux от Telegram (более 2ч и пропуск >40% постов).
+     */
+    suspend fun auditAndSyncFeed(
+        source: SourceEntity,
+        minifluxEntries: List<MinifluxEntry>,
+        sinceTimeMs: Long
+    ): Boolean = withContext(Dispatchers.IO) {
+        val channelUrl = source.feedUrl.ifBlank { source.websiteUrl }
+        val localItems = fetchChannelMessages(channelUrl, lastSyncTimeMs = 0L, maxPagesLimit = 1)
+        if (localItems.isEmpty()) return@withContext false
+
+        val localTimes = localItems.mapNotNull {
+            val t = parseIsoDate(it.pubDate)
+            if (t > 0L) t to it else null
+        }.sortedByDescending { it.first }
+
+        if (localTimes.isEmpty()) return@withContext false
+
+        val (latestLocalTime, _) = localTimes.first()
+        val latestMinifluxTime = minifluxEntries.maxOfOrNull { entry ->
+            parseIsoDate(entry.published_at)
+        } ?: 0L
+
+        val twoHoursMs = 2 * 3600_000L
+        if (latestLocalTime - latestMinifluxTime > twoHoursMs) {
+            val windowItems = localTimes.take(20)
+            if (windowItems.isNotEmpty()) {
+                val minifluxLinks = minifluxEntries.map { it.url }.toSet()
+                val missingCount = windowItems.count { (_, item) -> !minifluxLinks.contains(item.link) }
+                val missingRatio = missingCount.toFloat() / windowItems.size.toFloat()
+
+                if (missingRatio >= 0.40f) {
+                    MewsRepository.setTooltipState(TooltipOptions.ServerFeedLag(source.originalName))
+
+                    for ((pubTime, item) in windowItems) {
+                        if (pubTime >= sinceTimeMs && !minifluxLinks.contains(item.link)) {
+                            MewsRepository.addMessage(
+                                sourceId = source.id,
+                                messageTime = pubTime,
+                                link = item.link,
+                                messageText = item.description,
+                                title = item.title
+                            )
+                        }
+                    }
+                    return@withContext true
+                }
+            }
+        }
+        return@withContext false
+    }
+
     suspend fun scrapeEmbedMedia(postLink: String): List<String> = withContext(Dispatchers.IO) {
         val embedUrl = if (postLink.contains("?")) {
             "$postLink&embed=1"
@@ -176,47 +218,48 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
             "$postLink?embed=1"
         }
 
-        val httpClient = SharedHttpClient.createInstance(
-            MewsRepository.HUB_ADDRESS,
-            MewsRepository.SERVER_KEY,
-            enableProxy
-        )
         try {
-            val response = httpClient.get(embedUrl)
-            if (response.status !in 200..299) return@withContext emptyList()
+            SharedHttpClient.createInstance(
+                MewsRepository.HUB_ADDRESS,
+                MewsRepository.SERVER_KEY,
+                enableProxy
+            ).use { httpClient ->
+                val response = httpClient.get(embedUrl)
+                if (response.status !in 200..299) return@withContext emptyList()
 
-            val document = Jsoup.parse(response.body, embedUrl)
-            val elements = document.select(
-                ".tgme_widget_message_photo_wrap, .tgme_widget_message_video_wrap, .tgme_widget_message_roundvideo_wrap"
-            )
-            val regex = Regex("""url\(['"]?([^'")]+)['"]?\)""")
+                val document = Jsoup.parse(response.body, embedUrl)
+                val elements = document.select(
+                    ".tgme_widget_message_photo_wrap, .tgme_widget_message_video_wrap, .tgme_widget_message_roundvideo_wrap"
+                )
+                val regex = Regex("""url\(['"]?([^'")]+)['"]?\)""")
 
-            elements.mapNotNull { element ->
-                val rawUrl = if (
-                    element.hasClass("tgme_widget_message_video_wrap") ||
-                    element.hasClass("tgme_widget_message_roundvideo_wrap")
-                ) {
-                    val videoElement = element.selectFirst("video[src], video source[src]")
-                    val videoSrc = videoElement?.absUrl("src")?.ifBlank { videoElement.attr("src") }.orEmpty()
-                    if (videoSrc.isNotBlank()) {
-                        videoSrc
+                elements.mapNotNull { element ->
+                    val rawUrl = if (
+                        element.hasClass("tgme_widget_message_video_wrap") ||
+                        element.hasClass("tgme_widget_message_roundvideo_wrap")
+                    ) {
+                        val videoElement = element.selectFirst("video[src], video source[src]")
+                        val videoSrc = videoElement?.absUrl("src")?.ifBlank { videoElement.attr("src") }.orEmpty()
+                        if (videoSrc.isNotBlank()) {
+                            videoSrc
+                        } else {
+                            val thumbStyle = element.selectFirst(
+                                ".tgme_widget_message_video_thumb, .tgme_widget_message_roundvideo_thumb"
+                            )?.attr("style").orEmpty()
+                            regex.find(thumbStyle)?.groupValues?.get(1)
+                        }
                     } else {
-                        val thumbStyle = element.selectFirst(
-                            ".tgme_widget_message_video_thumb, .tgme_widget_message_roundvideo_thumb"
-                        )?.attr("style").orEmpty()
-                        regex.find(thumbStyle)?.groupValues?.get(1)
+                        val style = element.attr("style")
+                        regex.find(style)?.groupValues?.get(1)
                     }
-                } else {
-                    val style = element.attr("style")
-                    regex.find(style)?.groupValues?.get(1)
-                }
 
-                rawUrl?.let { url ->
-                    if (url.startsWith("//")) "https:$url" else url
-                }?.takeIf { it.isNotBlank() }
-            }.distinct()
-        } finally {
-            httpClient.close()
+                    rawUrl?.let { url ->
+                        if (url.startsWith("//")) "https:$url" else url
+                    }?.takeIf { it.isNotBlank() }
+                }.distinct()
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 }

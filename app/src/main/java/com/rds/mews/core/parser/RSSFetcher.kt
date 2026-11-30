@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import com.rds.mews.core.SharedHttpClient
 import com.rds.mews.core.TelegramRssClient
+import com.rds.mews.core.media.MediaUrlExtractor
 import com.rds.mews.database.main.SourceEntity
 import com.rds.mews.localcore.SourceType
 import com.rds.mews.repositories.MewsRepository
@@ -24,7 +25,7 @@ import java.util.TimeZone
 import kotlin.time.Duration.Companion.milliseconds
 
 class RssFetcher(
-    enableProxy: Boolean = false
+    private val enableProxy: Boolean = false
 ) {
     private val httpClient = SharedHttpClient.createInstance(MewsRepository.HUB_ADDRESS, MewsRepository.SERVER_KEY, enableProxy = false)
     private val minifluxClient = MinifluxClient(httpClient)
@@ -105,6 +106,12 @@ class RssFetcher(
 
                     if (maxPubTime > source.lastSyncTime) {
                         MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                    }
+
+                    if (isTelegram) {
+                        try {
+                            TelegramRssClient(enableProxy).auditAndSyncFeed(source, entries, source.lastSyncTime)
+                        } catch (_: Exception) {}
                     }
 
                     feedsProcessed++

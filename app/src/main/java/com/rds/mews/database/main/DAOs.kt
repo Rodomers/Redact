@@ -117,6 +117,9 @@ interface MessageDao {
     """)
     suspend fun getUniqueMessagesForSummarizing(userTimeMs: Long): List<MessageSummaryProjection>
 
+    @Query("SELECT * FROM messages WHERE source_id = :sourceId AND media_urls != '' ORDER BY pub_time DESC LIMIT 100")
+    suspend fun getMediaMessagesForSource(sourceId: Long): List<MessageEntity>
+
 
     @Query(
         """
