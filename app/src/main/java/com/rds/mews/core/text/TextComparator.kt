@@ -29,10 +29,18 @@ object TextComparator {
     suspend fun compareKeywords(keywords1: List<String>, keywords2: List<String>): Double {
         if (keywords1.isEmpty() || keywords2.isEmpty()) return 0.0
         val enhanced1 = keywords1.flatMap { word ->
-            (KeywordStatsRepository.getStringAliases(word) + KeywordStatsRepository.getStringAliases(keyword = word)).distinct()
+            try {
+                (KeywordStatsRepository.getStringAliases(word) + KeywordStatsRepository.getStringAliases(keyword = word)).distinct()
+            } catch (_: Throwable) {
+                listOf(word)
+            }
         }
         val enhanced2 = keywords2.flatMap { word ->
-            (KeywordStatsRepository.getStringAliases(word) + KeywordStatsRepository.getStringAliases(keyword = word)).distinct()
+            try {
+                (KeywordStatsRepository.getStringAliases(word) + KeywordStatsRepository.getStringAliases(keyword = word)).distinct()
+            } catch (_: Throwable) {
+                listOf(word)
+            }
         }
 
         var kwMatches = 0
@@ -119,7 +127,13 @@ object TextComparator {
 
     private fun calculateDice(s1: String, s2: String, calibrationFactor: Float = 1.15f): Float {
         if (s1 == s2) return 1.0f
-        if (s1.length < 2 || s2.length < 2) return 0.0f
+        val len1 = s1.length
+        val len2 = s2.length
+        if (len1 < 2 || len2 < 2) return 0.0f
+
+        val maxLen = maxOf(len1, len2)
+        val minLen = minOf(len1, len2)
+        if (minLen.toFloat() / maxLen.toFloat() < 0.3f) return 0.0f
 
         val b1 = getBigrams(s1)
         val b2 = getBigrams(s2)

@@ -89,7 +89,25 @@ class NewsSummarizer(private val llm: LLMClient) {
     )
 
     companion object {
-        private const val MATCH_RATE = 0.43f
+        const val MATCH_RATE = 0.45f
+        const val DEDUP_KEYWORD_WEIGHT = 1.0
+        const val DEDUP_TITLE_WEIGHT = 3.0
+        const val DEDUP_SUMMARY_WEIGHT = 2.0
+        const val DEDUP_ENTITY_WEIGHT = 2.5
+
+        const val DEDUP_MIN_KW_SCORE = 0.15
+        const val DEDUP_MIN_KW_MATCHES = 2
+        const val DEDUP_MIN_TITLE_THRESHOLD = 0.40f
+
+        const val DEDUP_AUTO_MATCH_TITLE_HIGH = 0.80
+        const val DEDUP_AUTO_MATCH_KW_MID = 0.5
+        const val DEDUP_AUTO_MATCH_SUMMARY_HIGH = 0.75
+
+        const val RANK_LENGTH_WEIGHT = 0.35
+        const val RANK_VOLUME_WEIGHT = 0.30
+        const val RANK_LLM_WEIGHT = 0.25
+        const val RANK_BURST_WEIGHT = 1.0
+
         private const val TOPIC_TOKEN_LIMIT = 6000
         private const val TOPIC_MAX_MESSAGES_LIMIT = 30
         private const val SIGNAL_SIMILARITY_THRESHOLD = 0.8f
@@ -720,7 +738,17 @@ class NewsSummarizer(private val llm: LLMClient) {
 
     private suspend fun compareTopics(
         topicTitle: String, topicKeywords: List<String>, otherTitle: String, otherKeywords: List<String>,
-        topicText: String? = null, otherText: String? = null
+        topicText: String? = null, otherText: String? = null,
+        kwWeight: Double = DEDUP_KEYWORD_WEIGHT,
+        titleWeight: Double = DEDUP_TITLE_WEIGHT,
+        summaryWeight: Double = DEDUP_SUMMARY_WEIGHT,
+        entityWeight: Double = DEDUP_ENTITY_WEIGHT,
+        minKwScore: Double = DEDUP_MIN_KW_SCORE,
+        minKwMatches: Int = DEDUP_MIN_KW_MATCHES,
+        minTitleThreshold: Float = DEDUP_MIN_TITLE_THRESHOLD,
+        autoMatchTitleHigh: Double = DEDUP_AUTO_MATCH_TITLE_HIGH,
+        autoMatchKwMid: Double = DEDUP_AUTO_MATCH_KW_MID,
+        autoMatchSummaryHigh: Double = DEDUP_AUTO_MATCH_SUMMARY_HIGH
     ): Double {
         if (topicKeywords.isEmpty() || otherKeywords.isEmpty()) return 0.0
         if (topicTitle.isEmpty() || otherTitle.isEmpty()) return 0.0
@@ -750,7 +778,7 @@ class NewsSummarizer(private val llm: LLMClient) {
         var kwMatches = 0
         for (tk in expandedTopicKeywords) {
             for (hk in expandedOtherKeywords) {
-                if (tk.equals(hk, ignoreCase = true) || TextComparator.areSimilar(tk.lowercase(), hk.lowercase(), 0.7f)) {
+                if (tk.equals(hk, ignoreCase = true) || (tk.length > 3 && hk.length > 3 && tk.regionMatches(0, hk, 0, 3, ignoreCase = true) && TextComparator.areSimilar(tk.lowercase(), hk.lowercase(), 0.8f))) {
                     kwMatches++
                     break
                 }
@@ -762,8 +790,8 @@ class NewsSummarizer(private val llm: LLMClient) {
             expandedOtherKeywords.size
         ).coerceAtLeast(1))
 
-        if ((keywordScore < 0.2 && kwMatches < 2) || titlesThreshold < 0.45f) return 0.0
-        if (keywordScore > 0.7 || (titlesThreshold > 0.65 && keywordScore > 0.5)) return 1.0
+        if ((keywordScore < minKwScore && kwMatches < minKwMatches) || titlesThreshold < minTitleThreshold) return 0.0
+        if (titlesThreshold > autoMatchTitleHigh && keywordScore > autoMatchKwMid) return 1.0
 
         val hasSummary = !topicText.isNullOrBlank() && !otherText.isNullOrBlank()
         val summaryThreshold = if (hasSummary) {
@@ -780,10 +808,23 @@ class NewsSummarizer(private val llm: LLMClient) {
             ).toDouble()
             (score - 0.6).coerceIn(0.0, 1.0) * 2.5
         } else 0.0
-        if (summaryThreshold > 0.7) return 1.0
+        if (summaryThreshold > autoMatchSummaryHigh && titlesThreshold >= minTitleThreshold) return 1.0
 
-        val totalWeight = if (hasSummary) 6.0 else 3.0
-        return (keywordScore * 2.0 + titlesThreshold * 1.0 + summaryThreshold * 3.0) / totalWeight
+        val minKwCount = minOf(expandedTopicKeywords.size, expandedOtherKeywords.size).coerceAtLeast(1)
+        val entityRatio = (kwMatches.toDouble() / minKwCount).coerceIn(0.0, 1.0)
+
+        var maxGraphEdge = 0.0
+        for (tk in expandedTopicKeywords) {
+            for (hk in expandedOtherKeywords) {
+                val weight = GraphCache.getEdgeWeight(tk, hk)
+                if (weight > maxGraphEdge) maxGraphEdge = weight
+            }
+        }
+        val entityScore = (entityRatio * 0.7 + maxGraphEdge * 0.3).coerceIn(0.0, 1.0)
+        val storylineBonus = if (kwMatches >= 2 && entityRatio >= 0.4) 0.25 else 0.0
+
+        val totalWeight = if (hasSummary) (kwWeight + titleWeight + summaryWeight + entityWeight) else (kwWeight + titleWeight + entityWeight)
+        return ((keywordScore * kwWeight + titlesThreshold * titleWeight + summaryThreshold * summaryWeight + (entityScore + storylineBonus) * entityWeight) / totalWeight).coerceIn(0.0, 1.0)
     }
 
     private suspend fun buildPayloads(
@@ -1217,8 +1258,13 @@ class NewsSummarizer(private val llm: LLMClient) {
                     }
                     .maxOfOrNull { it.peakZScore } ?: 0.0
 
-                val sBurst = kotlin.math.min(10.0, kotlin.math.max(0.0, peakZ) * 2.0)
-                val richnessScore = (sLength * 0.40) + (sVol * 0.35) + (wLlm * 0.25) + sBurst
+                val sBurst = kotlin.math.min(10.0, kotlin.math.max(0.0, peakZ) * RANK_BURST_WEIGHT)
+
+                val richnessScore = (sLength * RANK_LENGTH_WEIGHT) +
+                        (sVol * RANK_VOLUME_WEIGHT) +
+                        (wLlm * RANK_LLM_WEIGHT) +
+                        sBurst
+
                 val roundedWeight = richnessScore.roundToInt().coerceIn(1, 10)
                 topic.copy(weight = roundedWeight) to richnessScore
             }

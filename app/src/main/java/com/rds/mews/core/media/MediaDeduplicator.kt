@@ -8,6 +8,8 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.rds.mews.localcore.MediaWithSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 
 object MediaDeduplicator {
@@ -15,6 +17,7 @@ object MediaDeduplicator {
     private data class ProcessedMedia(
         val item: MediaWithSource,
         val hash: Long?,
+        val centerHash: Long?,
         val width: Int,
         val height: Int,
     )
@@ -32,58 +35,65 @@ object MediaDeduplicator {
         val preliminaryList = MediaUrlExtractor.deduplicateMediaWithSource(items)
         if (preliminaryList.isEmpty()) return@withContext emptyList()
 
-        val processedItems = mutableListOf<ProcessedMedia>()
+        val processedItems = preliminaryList.map { item ->
+            async {
+                val url = item.mediaLink
+                if (url.isBlank() || url.lowercase().contains(".svg")) return@async null
 
-        for (item in preliminaryList) {
-            val url = item.mediaLink
-            if (url.isBlank()) continue
+                val bitmap = loadBitmapForHash(appContext, url)
+                if (bitmap != null) {
+                    val w = bitmap.width
+                    val h = bitmap.height
+                    val hash = PerceptualHashUtils.calculateDHash(bitmap)
+                    val centerHash = PerceptualHashUtils.calculateCenterDHash(bitmap)
 
-            if (url.lowercase().contains(".svg")) continue
+                    if (DHashBlacklistManager.isBlacklisted(hash, threshold = 6) ||
+                        (centerHash != null && DHashBlacklistManager.isBlacklisted(centerHash, threshold = 6))
+                    ) {
+                        return@async null
+                    }
 
-            val bitmap = loadBitmapForHash(appContext, url)
-            if (bitmap != null) {
-                val w = bitmap.width
-                val h = bitmap.height
-                val hash = PerceptualHashUtils.calculateDHash(bitmap)
-
-                if (DHashBlacklistManager.isBlacklisted(hash, threshold = 2)) {
-                    continue
-                }
-
-                val sourceId = item.message?.source?.id ?: 0L
-                if ((sourceId > 0L) && (fetchSampledHistoricalMedia != null)) {
-                    val occurrence = sourceOccurrenceInHighlighted[sourceId] ?: 0
-                    if (occurrence < 3) {
-                        checkAndBlacklistIfRecurring(appContext, sourceId, hash, w, h, fetchSampledHistoricalMedia)
-                        if (DHashBlacklistManager.isBlacklisted(hash, threshold = 2)) {
-                            continue
+                    val sourceId = item.message?.source?.id ?: 0L
+                    if ((sourceId > 0L) && (fetchSampledHistoricalMedia != null)) {
+                        val occurrence = sourceOccurrenceInHighlighted[sourceId] ?: 0
+                        if (occurrence < 3) {
+                            checkAndBlacklistIfRecurring(appContext, sourceId, hash, w, h, fetchSampledHistoricalMedia)
+                            if (DHashBlacklistManager.isBlacklisted(hash, threshold = 6)) {
+                                return@async null
+                            }
                         }
                     }
-                }
 
-                processedItems.add(ProcessedMedia(item, hash, w, h))
-            } else {
-                processedItems.add(ProcessedMedia(item, null, 0, 0))
+                    ProcessedMedia(item, hash, centerHash, w, h)
+                } else {
+                    ProcessedMedia(item, null, null, 0, 0)
+                }
             }
-        }
+        }.awaitAll().filterNotNull()
 
         val result = mutableListOf<ProcessedMedia>()
         for (current in processedItems) {
-            val currentHash = current.hash
-            if (currentHash != null) {
-                val existingIndex = result.indexOfFirst { existing ->
-                    existing.hash != null && PerceptualHashUtils.isVisuallySimilar(existing.hash, currentHash, threshold = 2)
-                }
+            val currentCanonicalKey = MediaUrlExtractor.getCanonicalKey(current.item.mediaLink)
 
-                if (existingIndex >= 0) {
-                    val existing = result[existingIndex]
-                    val currentArea = current.width * current.height
-                    val existingArea = existing.width * existing.height
-                    if (currentArea > existingArea) {
-                        result[existingIndex] = current
-                    }
-                } else {
-                    result.add(current)
+            val existingIndex = result.indexOfFirst { existing ->
+                val existingCanonicalKey = MediaUrlExtractor.getCanonicalKey(existing.item.mediaLink)
+                val urlMatch = currentCanonicalKey.isNotBlank() && currentCanonicalKey == existingCanonicalKey
+
+                val visualMatch = PerceptualHashUtils.isVisuallySimilar(
+                    existing.hash, existing.centerHash,
+                    current.hash, current.centerHash,
+                    threshold = 6
+                )
+
+                urlMatch || visualMatch
+            }
+
+            if (existingIndex >= 0) {
+                val existing = result[existingIndex]
+                val currentArea = current.width * current.height
+                val existingArea = existing.width * existing.height
+                if (currentArea > existingArea || (existing.hash == null && current.hash != null)) {
+                    result[existingIndex] = current
                 }
             } else {
                 result.add(current)
@@ -97,6 +107,8 @@ object MediaDeduplicator {
         return try {
             val request = ImageRequest.Builder(context)
                 .data(url)
+                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .addHeader("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
                 .allowHardware(false)
                 .build()
             val result = (context.imageLoader.execute(request) as? SuccessResult)?.drawable
@@ -131,7 +143,7 @@ object MediaDeduplicator {
                     }
                     val bmp = loadBitmapForHash(context, url) ?: continue
                     val h = PerceptualHashUtils.calculateDHash(bmp)
-                    val isSimilar = PerceptualHashUtils.isVisuallySimilar(targetHash, h, threshold = 2)
+                    val isSimilar = PerceptualHashUtils.isVisuallySimilar(targetHash, h, threshold = 6)
                     val sameSize = bmp.width == width && bmp.height == height
                     if (isSimilar) {
                         foundInMessage = true
@@ -154,6 +166,6 @@ object MediaDeduplicator {
                 DHashBlacklistManager.addToBlacklist(context, targetHash)
             }
         } catch (_: Exception) {
-            }
+        }
     }
 }

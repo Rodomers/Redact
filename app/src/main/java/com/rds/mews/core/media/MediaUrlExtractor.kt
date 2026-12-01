@@ -59,22 +59,46 @@ object MediaUrlExtractor {
         return ext in MEDIA_EXTENSIONS
     }
 
-    private val HAS_RESIZE_SUFFIX_REGEX = Regex("""-\d{2,4}x\d{2,4}\.""", RegexOption.IGNORE_CASE)
+    private val HAS_RESIZE_SUFFIX_REGEX = Regex("""[_-]\d{2,4}x\d{2,4}\.""", RegexOption.IGNORE_CASE)
     private val DISCARD_QUERY_PARAMS = setOf(
         "w", "h", "width", "height", "resize", "fit", "crop", "quality", "q", "ssl", "size",
         "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-        "ref", "t", "token", "fbclid", "amp"
+        "ref", "t", "token", "fbclid", "amp", "maxwidth", "maxheight", "max_w", "max_h",
+        "scale", "format", "auto", "dpr", "s", "cx", "cy", "cw", "ch", "img", "url", "src",
+        "width_auto", "compress", "lossy", "output", "v", "ver", "version", "random", "rnd", "cache"
     )
+
+    private val RESIZE_DIMENSIONS_REGEX = Regex("""[_-]\d{2,4}[x_]\d{2,4}(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE)
+    private val RESIZE_SINGLE_DIM_REGEX = Regex("""[_-]\d{3,5}(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE)
+    private val VARIANT_TAGS_REGEX = Regex("""[_-](thumb|preview|large|medium|small|og|main|cropped|scaled|desktop|mobile|tablet|rect|pic|original)(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE)
+    private val KOMMERSANT_VARIANT_REGEX = Regex("""_t\d+(_\d+)?(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE)
+    private val RIA_NOVOSTI_PATH_REGEX = Regex("""(/images/\w+/\w+/\w+/\d+)(_[^.]+)?(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE)
+    private val TASS_THUMBS_REGEX = Regex("""/(width/\d+|thumbs/v2/\d+x\d+)/""", RegexOption.IGNORE_CASE)
+    private val SUBDOMAIN_CDN_REGEX = Regex("""^(https?://)(cdnn?\d*|s\d*|icdn\d*|phototass\d*)\.""", RegexOption.IGNORE_CASE)
 
     fun getCanonicalKey(url: String): String {
         if (url.isBlank()) return ""
-        val cleanUrl = url.trim().replace(Regex("^http://", RegexOption.IGNORE_CASE), "https://")
+        var cleanUrl = url.trim().replace(Regex("^http://", RegexOption.IGNORE_CASE), "https://")
             .substringBefore("#")
+
+        if (cleanUrl.contains("cdnvideo.ru") || cleanUrl.contains("phototass")) {
+            cleanUrl = cleanUrl.replace(Regex("""https://[^/]*cdnvideo\.ru"""), "https://tass.ru")
+                .replace(Regex("""https://[^/]*phototass\.ru"""), "https://tass.ru")
+        }
+
+        cleanUrl = SUBDOMAIN_CDN_REGEX.replace(cleanUrl, "$1")
+        cleanUrl = TASS_THUMBS_REGEX.replace(cleanUrl, "/")
 
         val pathPart = cleanUrl.substringBefore("?")
         val queryPart = if (cleanUrl.contains("?")) cleanUrl.substringAfter("?") else ""
 
-        val normalizedPath = pathPart.replace(Regex("""(-\d{2,4}x\d{2,4})(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE), "$2")
+        var normalizedPath = pathPart
+        normalizedPath = RIA_NOVOSTI_PATH_REGEX.replace(normalizedPath, "$1$3")
+        normalizedPath = KOMMERSANT_VARIANT_REGEX.replace(normalizedPath, "$2")
+        normalizedPath = RESIZE_DIMENSIONS_REGEX.replace(normalizedPath, "$1")
+        normalizedPath = VARIANT_TAGS_REGEX.replace(normalizedPath, "$2")
+        normalizedPath = RESIZE_SINGLE_DIM_REGEX.replace(normalizedPath, "$1")
+        normalizedPath = Regex("""[/-_-](pic|original|rect|thumb|preview|large|medium|small|og|main|cropped|scaled)(\.[a-zA-Z0-9]+)$""", RegexOption.IGNORE_CASE).replace(normalizedPath, "$2")
 
         val filteredQueryParams = if (queryPart.isNotBlank()) {
             queryPart.split("&")
@@ -202,6 +226,17 @@ object MediaUrlExtractor {
     private fun isFilterableMedia(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
         if (lower.endsWith(".svg") || lower.contains(".svg?") || lower.contains(".svg#")) return false
-        return !(lower.contains("1x1") || lower.contains("pixel.gif") || lower.contains("spacer.gif") || lower.contains("blank.gif"))
+        if (lower.contains("1x1") || lower.contains("pixel.gif") || lower.contains("spacer.gif") || lower.contains("blank.gif")) return false
+
+        val lowerClean = lower.substringBefore("?").substringBefore("#")
+        val fileName = lowerClean.substringAfterLast("/")
+        if (fileName.contains("logo") || fileName.contains("favicon") || fileName.contains("avatar") ||
+            fileName.contains("badge") || fileName.contains("icon_") || fileName.startsWith("icon") ||
+            fileName.contains("share") || fileName.contains("widget") || fileName.contains("spinner") ||
+            fileName.contains("loader") || fileName.contains("ad_") || fileName.contains("banner")
+        ) {
+            return false
+        }
+        return true
     }
 }

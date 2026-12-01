@@ -26,7 +26,12 @@ object GraphCache {
     suspend fun getRelatedEntities(keyword: String, threshold: Double = 0.7): Set<String> {
         val key = keyword.lowercase()
         return relatedEntitiesCache.getOrPut(key) {
-            KeywordStatsRepository.getRelatedEntities(key, threshold)
+            if (!KeywordStatsRepository.ensureInitialized()) return@getOrPut setOf(key)
+            try {
+                KeywordStatsRepository.getRelatedEntities(key, threshold)
+            } catch (_: Exception) {
+                setOf(key)
+            }
         }
     }
 
@@ -35,14 +40,24 @@ object GraphCache {
         val b = nodeB.lowercase()
         val key = if (a < b) Pair(a, b) else Pair(b, a)
         return edgeCache.getOrPut(key) {
-            KeywordStatsRepository.getEdgeWeight(a, b)
+            if (!KeywordStatsRepository.ensureInitialized()) return@getOrPut 0.0
+            try {
+                KeywordStatsRepository.getEdgeWeight(a, b)
+            } catch (_: Exception) {
+                0.0
+            }
         }
     }
 
     suspend fun findAlias(term: String): TermAliasEntity? {
         val key = term.lowercase()
         return aliasCache.getOrPut(key) {
-            OptionalAlias(KeywordStatsRepository.findAlias(key))
+            if (!KeywordStatsRepository.ensureInitialized()) return@getOrPut OptionalAlias(null)
+            try {
+                OptionalAlias(KeywordStatsRepository.findAlias(key))
+            } catch (_: Exception) {
+                OptionalAlias(null)
+            }
         }.value
     }
 

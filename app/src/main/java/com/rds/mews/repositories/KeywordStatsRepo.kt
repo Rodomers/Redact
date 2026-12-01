@@ -25,6 +25,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.time.Duration.Companion.milliseconds
 
 enum class EntityCategories(val category: String) {
     PERSONS("persons"),
@@ -88,6 +89,16 @@ object KeywordStatsRepository {
 //            .flowOn(Dispatchers.IO)
 
         isInitialized = true
+    }
+
+    suspend fun ensureInitialized(): Boolean {
+        if (isInitialized) return true
+        var attempts = 0
+        while (!isInitialized && attempts < 30) {
+            kotlinx.coroutines.delay(100.milliseconds)
+            attempts++
+        }
+        return isInitialized
     }
 
     suspend fun updateWordStats(wordCounts: Map<String, Double>) {

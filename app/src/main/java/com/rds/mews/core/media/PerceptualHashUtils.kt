@@ -37,6 +37,31 @@ object PerceptualHashUtils {
         return hash
     }
 
+    @WorkerThread
+    fun calculateCenterDHash(bitmap: Bitmap): Long? {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 20 || h < 20) return null
+
+        val cropMarginX = (w * 0.15f).toInt()
+        val cropMarginY = (h * 0.15f).toInt()
+        val cropWidth = w - (cropMarginX * 2)
+        val cropHeight = h - (cropMarginY * 2)
+
+        if (cropWidth <= 0 || cropHeight <= 0) return null
+
+        return try {
+            val centerBitmap = Bitmap.createBitmap(bitmap, cropMarginX, cropMarginY, cropWidth, cropHeight)
+            val centerHash = calculateDHash(centerBitmap)
+            if (centerBitmap != bitmap) {
+                centerBitmap.recycle()
+            }
+            centerHash
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun getLuminance(color: Int): Int {
         val r = (color shr 16) and 0xFF
         val g = (color shr 8) and 0xFF
@@ -48,8 +73,24 @@ object PerceptualHashUtils {
         return java.lang.Long.bitCount(hash1 xor hash2)
     }
 
-    fun isVisuallySimilar(hash1: Long, hash2: Long, threshold: Int = 2): Boolean {
+    fun isVisuallySimilar(hash1: Long, hash2: Long, threshold: Int = 6): Boolean {
         return hammingDistance(hash1, hash2) <= threshold
+    }
+
+    fun isVisuallySimilar(
+        hash1: Long?,
+        centerHash1: Long?,
+        hash2: Long?,
+        centerHash2: Long?,
+        threshold: Int = 6
+    ): Boolean {
+        if (hash1 != null && hash2 != null) {
+            if (hammingDistance(hash1, hash2) <= threshold) return true
+        }
+        if (centerHash1 != null && centerHash2 != null) {
+            if (hammingDistance(centerHash1, centerHash2) <= threshold) return true
+        }
+        return false
     }
 
     fun isSquareOrNearSquare(width: Int, height: Int): Boolean {
