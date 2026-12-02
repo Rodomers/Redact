@@ -100,7 +100,6 @@ import com.rds.mews.ui.custom_elements.titles_card.BlitzCardSourceExpansionOverl
 import com.rds.mews.ui.custom_elements.titles_card.BlitzCarouselRow
 import com.rds.mews.ui.custom_elements.titles_card.TitlesCard
 import com.rds.mews.ui.theme.Shapes
-import com.rds.mews.viewmodels.TitlesScrollEvent
 import com.rds.mews.viewmodels.TitlesViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -129,37 +128,6 @@ fun TitlesScreen(
     bottomSpacer: Dp,
     onOverscrollDetected: () -> Unit = {}
 ) {
-    LaunchedEffect(Unit) {
-        viewModel.scrollEvents.collect { event ->
-            when (event) {
-                is TitlesScrollEvent.ScrollToTop -> lazyGridState.animateScrollToItem(0)
-                is TitlesScrollEvent.ScrollToItem -> {
-                    if (event.animated) {
-                        val targetIndex = event.id
-                        val currentIndex = lazyGridState.firstVisibleItemIndex
-                        val distance = kotlin.math.abs(targetIndex - currentIndex)
-
-                        if (distance > 10) {
-                            val preTargetIndex = if (targetIndex > currentIndex) {
-                                targetIndex - 5
-                            } else {
-                                targetIndex + 5
-                            }
-                            lazyGridState.scrollToItem(preTargetIndex)
-                        }
-
-                        lazyGridState.animateScrollToItem(
-                            index = targetIndex,
-                            scrollOffset = -150
-                        )
-                    } else {
-                        lazyGridState.scrollToItem(event.id)
-                    }
-                }
-            }
-        }
-    }
-
     val groupedItems by viewModel.groupedTitles.collectAsStateWithLifecycle()
     val groupStates by viewModel.groupStates.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()

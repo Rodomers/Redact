@@ -112,7 +112,8 @@ object MediaDeduplicator {
                 .allowHardware(false)
                 .build()
             val result = (context.imageLoader.execute(request) as? SuccessResult)?.drawable
-            (result as? BitmapDrawable)?.bitmap
+            val bitmap = (result as? BitmapDrawable)?.bitmap
+            if (bitmap != null && !bitmap.isRecycled) bitmap else null
         } catch (_: Exception) {
             null
         }

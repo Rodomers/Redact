@@ -14,9 +14,6 @@ object PerceptualHashUtils {
 
         val pixels = IntArray(72)
         resized.getPixels(pixels, 0, 9, 0, 0, 9, 8)
-        if (resized != bitmap) {
-            resized.recycle()
-        }
 
         var bitIndex = 0
         for (y in 0 until 8) {
@@ -53,9 +50,6 @@ object PerceptualHashUtils {
         return try {
             val centerBitmap = Bitmap.createBitmap(bitmap, cropMarginX, cropMarginY, cropWidth, cropHeight)
             val centerHash = calculateDHash(centerBitmap)
-            if (centerBitmap != bitmap) {
-                centerBitmap.recycle()
-            }
             centerHash
         } catch (_: Exception) {
             null

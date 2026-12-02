@@ -167,7 +167,27 @@ fun MainScreen(mainActivity: MainActivity) {
                         }
                     }
                     is TitlesScrollEvent.ScrollToItem -> {
-                        titlesGridState.scrollToItem(event.id)
+                        if (event.animated) {
+                            val targetIndex = event.id
+                            val currentIndex = titlesGridState.firstVisibleItemIndex
+                            val distance = kotlin.math.abs(targetIndex - currentIndex)
+
+                            if (distance > 10) {
+                                val preTargetIndex = if (targetIndex > currentIndex) {
+                                    targetIndex - 5
+                                } else {
+                                    targetIndex + 5
+                                }
+                                titlesGridState.scrollToItem(preTargetIndex)
+                            }
+
+                            titlesGridState.animateScrollToItem(
+                                index = targetIndex,
+                                scrollOffset = -150
+                            )
+                        } else {
+                            titlesGridState.scrollToItem(event.id)
+                        }
                     }
                 }
             }

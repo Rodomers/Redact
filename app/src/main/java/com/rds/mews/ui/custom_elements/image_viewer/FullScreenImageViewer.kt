@@ -543,14 +543,14 @@ fun FullScreenImageViewer(
                                     alpha = if (showPreview) 1f else 0f
                                 }
 
-                                if (lastFrameBitmap != null) {
+                                if (lastFrameBitmap != null && !lastFrameBitmap.isRecycled) {
                                     Image(
                                         bitmap = lastFrameBitmap.asImageBitmap(),
                                         contentDescription = null,
                                         modifier = previewLayerModifier,
                                         contentScale = ContentScale.Fit
                                     )
-                                } else if (initialCachedThumb != null) {
+                                } else if (initialCachedThumb != null && !initialCachedThumb.isRecycled) {
                                     Image(
                                         bitmap = initialCachedThumb.asImageBitmap(),
                                         contentDescription = null,

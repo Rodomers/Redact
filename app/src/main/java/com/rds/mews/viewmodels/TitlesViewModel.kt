@@ -162,7 +162,7 @@ class TitlesViewModel(
             else -> actuals.filter { it.status == TitleStatus.DEFAULT.statusId }
         }
 
-        val finalFiltered = if (greetings.isNotEmpty()) greetings else filteredActuals
+        val finalFiltered = if (filteredActuals.isNotEmpty()) filteredActuals else greetings
 
         finalFiltered.groupBy { title ->
             getDateFromUnix(title.eventTime, today).copy(time = "00:00")
@@ -662,7 +662,14 @@ class TitlesViewModel(
                     }
                 }
 
-                val combinedTitles = greetingList + actualTitles
+                val combinedTitles = if (actualTitles.isNotEmpty()) {
+                    if (_greetingMessages.value.isNotEmpty()) {
+                        _greetingMessages.value = emptyList()
+                    }
+                    actualTitles
+                } else {
+                    greetingList + actualTitles
+                }
                 _titles.value = combinedTitles
 
                 val isExpandChanged = lastExpandSources != currentExpandSources

@@ -236,9 +236,6 @@ class VideoThumbnailFetcher(
                             ?: return@async null
 
                         val scaledBitmap = scaleBitmapIfNeeded(rawBitmap, 720)
-                        if (scaledBitmap !== rawBitmap) {
-                            rawBitmap.recycle()
-                        }
 
                         VideoCacheManager.recordMediaSize(
                             url,

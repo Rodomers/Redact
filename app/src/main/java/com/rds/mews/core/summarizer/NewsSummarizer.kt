@@ -393,7 +393,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                         val topicMessages = topic.ids?.mapNotNull { rawMessagesMap[it] } ?: emptyList()
                         val totalCharCount = topicMessages.sumOf { it.cleanText.length }
 
-                        val isShortTopic = totalCharCount <= 600 || (topicMessages.size == 1 && totalCharCount <= 1000)
+                        val isShortTopic = totalCharCount <= 300 || (topicMessages.size == 1 && totalCharCount <= 500)
 
                         if (isShortTopic && blitzList.size < targetBlitzQuota) {
                             blitzList.add(topic.copy(isBlitz = true))
@@ -754,10 +754,20 @@ class NewsSummarizer(private val llm: LLMClient) {
         if (topicTitle.isEmpty() || otherTitle.isEmpty()) return 0.0
 
         val expandedTopicKeywords = topicKeywords.toMutableSet()
-        for (kw in topicKeywords) expandedTopicKeywords += GraphCache.getRelatedEntities(kw, 0.9)
+        for (kw in topicKeywords) {
+            expandedTopicKeywords += GraphCache.getRelatedEntities(kw, 0.9)
+            val alias = GraphCache.findAlias(kw)
+            if (alias?.entityTarget != null) expandedTopicKeywords += alias.entityTarget
+            if (alias?.keywordTarget != null) expandedTopicKeywords += alias.keywordTarget
+        }
 
         val expandedOtherKeywords = otherKeywords.toMutableSet()
-        for (kw in otherKeywords) expandedOtherKeywords += GraphCache.getRelatedEntities(kw, 0.9)
+        for (kw in otherKeywords) {
+            expandedOtherKeywords += GraphCache.getRelatedEntities(kw, 0.9)
+            val alias = GraphCache.findAlias(kw)
+            if (alias?.entityTarget != null) expandedOtherKeywords += alias.entityTarget
+            if (alias?.keywordTarget != null) expandedOtherKeywords += alias.keywordTarget
+        }
 
         val cleanTopicTitle = topicTitle.lowercase().trim()
         val cleanOtherTitle = otherTitle.lowercase().trim()
@@ -821,7 +831,21 @@ class NewsSummarizer(private val llm: LLMClient) {
             }
         }
         val entityScore = (entityRatio * 0.7 + maxGraphEdge * 0.3).coerceIn(0.0, 1.0)
-        val storylineBonus = if (kwMatches >= 2 && entityRatio >= 0.4) 0.25 else 0.0
+
+        var realEntityMatches = 0
+        for (tk in topicKeywords) {
+            if (KeywordStatsRepository.isKnownEntity(tk)) {
+                for (hk in otherKeywords) {
+                    if (tk.equals(hk, ignoreCase = true) || TextComparator.areSimilar(tk.lowercase(), hk.lowercase(), 0.8f)) {
+                        realEntityMatches++
+                        break
+                    }
+                }
+            }
+        }
+
+        val entityFraction = if (kwMatches > 0) (realEntityMatches.toDouble() / kwMatches) else 0.0
+        val storylineBonus = (entityFraction * 0.50).coerceIn(0.0, 0.50)
 
         val totalWeight = if (hasSummary) (kwWeight + titleWeight + summaryWeight + entityWeight) else (kwWeight + titleWeight + entityWeight)
         return ((keywordScore * kwWeight + titlesThreshold * titleWeight + summaryThreshold * summaryWeight + (entityScore + storylineBonus) * entityWeight) / totalWeight).coerceIn(0.0, 1.0)
@@ -1234,7 +1258,7 @@ class NewsSummarizer(private val llm: LLMClient) {
         val ln15 = kotlin.math.ln(15.0)
         val ln50 = kotlin.math.ln(50.0)
 
-        val scoredDeferreds = topics.map { topic ->
+        val rawScoredTopics = topics.map { topic ->
             async(Dispatchers.Default) {
                 val wLlm = topic.weight.coerceIn(1, 10).toDouble()
                 val n = (topic.ids?.size ?: 1).coerceAtLeast(1).toDouble()
@@ -1260,19 +1284,22 @@ class NewsSummarizer(private val llm: LLMClient) {
 
                 val sBurst = kotlin.math.min(10.0, kotlin.math.max(0.0, peakZ) * RANK_BURST_WEIGHT)
 
-                val richnessScore = (sLength * RANK_LENGTH_WEIGHT) +
+                val rawScore = (sLength * RANK_LENGTH_WEIGHT) +
                         (sVol * RANK_VOLUME_WEIGHT) +
                         (wLlm * RANK_LLM_WEIGHT) +
                         sBurst
-
-                val roundedWeight = richnessScore.roundToInt().coerceIn(1, 10)
-                topic.copy(weight = roundedWeight) to richnessScore
+                topic to rawScore
             }
-        }
+        }.awaitAll()
 
-        scoredDeferreds.awaitAll()
+        val maxRawScore = rawScoredTopics.maxOfOrNull { it.second }?.coerceAtLeast(1.0) ?: 1.0
+
+        rawScoredTopics
             .sortedByDescending { it.second }
-            .map { it.first }
+            .map { (topic, rawScore) ->
+                val scaledWeight = ((rawScore / maxRawScore) * 10.0).roundToInt().coerceIn(1, 10)
+                topic.copy(weight = scaledWeight)
+            }
     }
 
     private suspend fun mergeIntoGlobal(newTopics: List<Topics>, globalCache: MutableList<Topics>) {
@@ -1524,16 +1551,15 @@ class NewsSummarizer(private val llm: LLMClient) {
                 [{"id": <id>, "title": "<Заголовок>", "text": "<текст>"}]
                 Ввод: $jsonInput
                 """.trimIndent()
-                    } else {
-                        """
+            } else {
+                """
                 Ты — профессиональный журналист-аналитик ведущего новостного издания. Твоя задача — формировать качественные, фактурные и глубокие новостные материалы.
                 
                 ИНСТРУКЦИИ:
-                1. СТРУКТУРА И ОБЪЕМ (МАСШТАБИРУЮТСЯ ПО ОБЪЕМУ ФАКТУРЫ):
-                   - Не сжимай насыщенный фактами материал в 1–2 куцых предложения. Не выбрасывай цифры, таймлайны и аргументы ради экономии места.
-                   - Если фактуры немного (1 новость): пиши 1–2 емких, плотных абзаца без пустой воды.
-                   - Если фактуры достаточно: пиши разбор из 2–3 абзацев (суть события -> ключевые детали и контекст -> последствия/реакции).
-                   - Если информации много (крупный сюжет, цепочка сообщений, контекст сюжета): пиши полноценный лонгрид (от 3–4 абзацев и более), подробно раскрывая предысторию, хронологию и позиции сторон.
+                1. СТРУКТУРА И ФАКТУРА:
+                   - Сохраняй всю фактуру оригиналов (цифры, имена, даты, суммы, должности и термины). Поверхностные обобщения запрещены.
+                   - Верхний порог объема — до 500–600 слов. Формируй естественный объем текста строго на основе полноты исходной фактуры.
+                   - Не сжимай насыщенный фактами материал в куцые 1–2 предложения.
                    - Если requires_update_header = true: пиши ТОЛЬКО дополнение (свежие факты, отсутствующие в предыстории).
                 2.СТИЛЬ И РИТМ: Связный глубокий нарратив без канцелярита. Чередуй короткие и сложные предложения. Активный залог вместо страдательного («суд оштрафовал», а не «был наложен штраф»). Ключевые цитаты — прямой речью в кавычках («»).
                 СТОП-СЛОВА: «стоит отметить», «важно подчеркнуть», «как стало известно», «неотъемлемая часть» и т.д.
