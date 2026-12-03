@@ -201,6 +201,7 @@ fun TitlesScreen(
         onOpenFullscreenMedia = viewModel::openFullscreenMedia,
         onUpdateFullscreenMediaPage = viewModel::updateFullscreenMediaPage,
         onMarkFullscreenMediaOpened = viewModel::markFullscreenMediaOpened,
+        onStartClosingFullscreenMedia = viewModel::startClosingFullscreenMedia,
         onCloseFullscreenMedia = viewModel::closeFullscreenMedia,
         onUpdateMediaItemBounds = viewModel::updateMediaItemBounds,
         onUpdateMediaContainerBounds = viewModel::updateMediaContainerBounds,
@@ -213,7 +214,6 @@ fun TitlesScreen(
 @SuppressLint("LocalContextGetResourceValueCall")
 @OptIn(
     ExperimentalMaterial3Api::class,
-    ExperimentalFoundationApi::class,
     ExperimentalLayoutApi::class
 )
 @Composable
@@ -268,6 +268,7 @@ fun TitlesGrid(
     onOpenFullscreenMedia: (Long, Int) -> Unit,
     onUpdateFullscreenMediaPage: (Int) -> Unit,
     onMarkFullscreenMediaOpened: () -> Unit,
+    onStartClosingFullscreenMedia: () -> Unit = {},
     onCloseFullscreenMedia: () -> Unit,
     onUpdateMediaItemBounds: (Long, Int, Rect) -> Unit,
     onUpdateMediaContainerBounds: (Long, Rect) -> Unit,
@@ -519,7 +520,7 @@ fun TitlesGrid(
                                     val scrollState = rememberScrollState()
                                     val currentImg = mediaPages[item.id] ?: statesItem?.currentImage ?: 0
                                     val clickedImageIndex = fullscreenMediaState
-                                        ?.takeIf { it.titleId == item.id }
+                                        ?.takeIf { it.titleId == item.id && !it.isClosing }
                                         ?.currentPage
 
                                     TitlesCard(
@@ -622,7 +623,7 @@ fun TitlesGrid(
                                     dynamicMediaUrls = dynamicMediaUrls,
                                     carouselState = carouselState,
                                     cardImagePages = mediaPages,
-                                    fullscreenTitleId = fullscreenMediaState?.titleId,
+                                    fullscreenTitleId = fullscreenMediaState?.takeIf { !it.isClosing }?.titleId,
                                     fullscreenPage = fullscreenMediaState?.currentPage,
                                     onToggleExpanded = { clickedTitle, bounds, dateStr ->
                                         expandedBlitzData = ExpandedBlitzData(
@@ -696,7 +697,7 @@ fun TitlesGrid(
 
                 val currentImg = mediaPages[titleId] ?: statesItem?.currentImage ?: 0
                 val overlayClickedImageIndex = fullscreenMediaState
-                    ?.takeIf { it.titleId == titleId }
+                    ?.takeIf { it.titleId == titleId && !it.isClosing }
                     ?.currentPage
 
                 RootViewOverlay {
@@ -746,6 +747,7 @@ fun TitlesGrid(
                     imageBoundsMap = activeImageBounds,
                     videoPlayerController = videoPlayerController,
                     onOpened = onMarkFullscreenMediaOpened,
+                    onClosing = onStartClosingFullscreenMedia,
                     onClose = onCloseFullscreenMedia,
                     onPageChanged = onUpdateFullscreenMediaPage,
                     setShowImages = setShowMedia,

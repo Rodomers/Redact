@@ -63,8 +63,13 @@ object SharedHttpClient {
 
             builder.addInterceptor { chain ->
                 val request = chain.request()
-                Log.d("API_LOG", "--> ${request.method} ${request.url.toString().replace(
-                    MewsRepository.SERVER_KEY, "server key")}")
+                val urlStr = request.url.toString()
+                val logUrl = if (MewsRepository.SERVER_KEY.isNotBlank()) {
+                    urlStr.replace(MewsRepository.SERVER_KEY, "server key")
+                } else {
+                    urlStr
+                }
+                Log.d("API_LOG", "--> ${request.method} $logUrl")
                 try {
                     val response = chain.proceed(request)
                     Log.d("API_LOG", "<-- ${response.code} ${if (response.isSuccessful) "OK" else "FAIL"}")

@@ -307,27 +307,23 @@ object KeywordStatsRepository {
         return burstClusterDao.getActiveClusters(sinceTimestamp)
     }
 
-    fun saveBurstCluster(cluster: BurstClusterEntity): Boolean {
-        var original = true
-        externalScope.launch(Dispatchers.IO) {
-            val found = burstClusters.first().findLast { TextComparator.compareKeywords(cluster.keywords, it.keywords) >= 0.8 }
-            when (found) {
-                null -> burstClusterDao.upsertCluster(cluster)
-                else -> {
-                    original = false
-                    burstClusterDao.upsertCluster(
-                        found.copy(
-                            keywords = (found.keywords + cluster.keywords).distinct(),
-                            messageIds = (found.messageIds + cluster.messageIds).distinct(),
-                            peakZScore = max(found.peakZScore, cluster.peakZScore),
-                            timestamp = cluster.timestamp
-                        )
-                    )
-                }
-            }
+    suspend fun saveBurstCluster(cluster: BurstClusterEntity): Boolean = withContext(Dispatchers.IO) {
+        val existingClusters = burstClusters.first()
+        val found = existingClusters.findLast { TextComparator.compareKeywords(cluster.keywords, it.keywords) >= 0.8 }
+        if (found == null) {
             burstClusterDao.upsertCluster(cluster)
+            true
+        } else {
+            burstClusterDao.upsertCluster(
+                found.copy(
+                    keywords = (found.keywords + cluster.keywords).distinct(),
+                    messageIds = (found.messageIds + cluster.messageIds).distinct(),
+                    peakZScore = max(found.peakZScore, cluster.peakZScore),
+                    timestamp = cluster.timestamp
+                )
+            )
+            false
         }
-        return original
     }
 
     fun deleteClusters(cutoffTimestamp: Long? = null) {

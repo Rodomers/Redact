@@ -43,6 +43,9 @@ data class MinifluxEntriesResponse(
 class MinifluxClient(
     private val httpClient: SharedHttpClient.JdkClient
 ) {
+    val isConfigured: Boolean
+        get() = MewsRepository.MINIFLUX_ADDRESS.isNotBlank()
+
     private val baseUrl: String
         get() {
             val addr = MewsRepository.MINIFLUX_ADDRESS.trim().removeSuffix("/")
@@ -61,13 +64,16 @@ class MinifluxClient(
             } else {
                 finalUrl.trimEnd('/').split("/").last().substringBefore("?")
             }
-            val encodedKey = URLEncoder.encode(MewsRepository.SERVER_KEY, "UTF-8").replace("+", "%20")
-            finalUrl = "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/${username.trim()}?key=$encodedKey"
+            if (MewsRepository.HUB_ADDRESS.isNotBlank()) {
+                val encodedKey = URLEncoder.encode(MewsRepository.SERVER_KEY, "UTF-8").replace("+", "%20")
+                finalUrl = "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/${username.trim()}?key=$encodedKey"
+            }
         }
         return finalUrl
     }
 
     suspend fun createFeed(feedUrl: String): Long = withContext(Dispatchers.IO) {
+        if (!isConfigured) throw RuntimeException("Miniflux address is not configured")
         val finalUrl = buildMinifluxUrl(feedUrl)
         val url = "$baseUrl/feeds"
 
@@ -75,7 +81,7 @@ class MinifluxClient(
             MinifluxFeedCreationRequest(
                 feed_url = finalUrl,
                 category_id = 1L,
-                crawler = !finalUrl.contains(MewsRepository.HUB_ADDRESS)
+                crawler = MewsRepository.HUB_ADDRESS.isBlank() || !finalUrl.contains(MewsRepository.HUB_ADDRESS)
             )
         )
 
@@ -95,6 +101,7 @@ class MinifluxClient(
     }
 
     suspend fun getEntries(feedId: Long, afterTimeMs: Long, limit: Int = 500): List<MinifluxEntry> = withContext(Dispatchers.IO) {
+        if (!isConfigured) throw RuntimeException("Miniflux address is not configured")
         val afterSeconds = afterTimeMs / 1000
         val url = "$baseUrl/feeds/$feedId/entries?limit=$limit&published_after=$afterSeconds&direction=asc&order=published_at&_cb=${System.currentTimeMillis()}"
 
@@ -115,7 +122,7 @@ class MinifluxClient(
     }
 
     suspend fun getFeedIdByUrl(feedUrl: String): Long? = withContext(Dispatchers.IO) {
-        val finalUrl = buildMinifluxUrl(feedUrl)
+        if (!isConfigured) return@withContext null
 
         val url = "$baseUrl/feeds?_cb=${System.currentTimeMillis()}"
         val headers = mapOf(
@@ -131,6 +138,23 @@ class MinifluxClient(
         data class MinifluxFeed(val id: Long, val feed_url: String)
         val feeds = SharedHttpClient.jsonParser.decodeFromString<List<MinifluxFeed>>(response.body)
 
+        val isTg = defineSourceType(feedUrl) == SourceType.TELEGRAM
+        if (isTg) {
+            val username = when {
+                feedUrl.startsWith("@") -> feedUrl.drop(1)
+                else -> feedUrl.trimEnd('/').split("/").last().substringBefore("?")
+            }.lowercase().trim()
+
+            val foundTg = feeds.find { feed ->
+                val u = feed.feed_url.lowercase()
+                u.contains("/telegram/channel/$username") ||
+                u.contains("/s/$username") ||
+                u.trimEnd('/').endsWith("/$username")
+            }
+            if (foundTg != null) return@withContext foundTg.id
+        }
+
+        val finalUrl = buildMinifluxUrl(feedUrl)
         var found = feeds.find { it.feed_url == finalUrl }
 
         if (found == null && finalUrl.contains("/telegram/channel/")) {
@@ -172,7 +196,56 @@ object SourceResolver {
                 }
                 websiteUrl = "https://t.me/s/$username"
                 feedUrlToSave = websiteUrl
-                urlToPing = buildTelegramRssUrl(username)
+                urlToPing = buildTelegramRssUrl(username, limit = 1)
+
+                if (urlToPing.isNotBlank()) {
+                    val response = httpClient.get(urlToPing)
+                    if (response.status in 200..299 && response.body.isNotBlank()) {
+                        val doc = Jsoup.parse(response.body, urlToPing, Parser.xmlParser())
+                        if (doc.selectFirst("rss, feed, channel") != null) {
+                            val name = doc.select("title").firstOrNull()?.text()
+                            if (name != null && name.lowercase() != "welcome to rsshub!") {
+                                val finalName = if (name.lowercase().contains("telegram")) {
+                                    if (name.contains("-")) name.substringBeforeLast("-").trim() else name.trim()
+                                } else {
+                                    name
+                                }
+                                val xmlAvatarUrl = doc.selectFirst("channel > image > url, logo, icon")?.text()?.takeIf { it.isNotBlank() }
+                                val avatarUrl = xmlAvatarUrl ?: findAvatarUrl(websiteUrl, httpClient, sourceType)
+                                return ResolvedSource(
+                                    name = finalName,
+                                    websiteUrl = websiteUrl,
+                                    feedUrl = feedUrlToSave,
+                                    type = sourceType,
+                                    avatarUrl = avatarUrl
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val tgResponse = httpClient.get(websiteUrl)
+                if (tgResponse.status in 200..299 && tgResponse.body.isNotBlank()) {
+                    val doc = Jsoup.parse(tgResponse.body, websiteUrl)
+                    val titleEl = doc.selectFirst(".tgme_channel_info_header_title, .tgme_page_title, meta[property=\"og:title\"]")
+                    val name = when {
+                        titleEl?.tagName() == "meta" -> titleEl.attr("content")
+                        else -> titleEl?.text().orEmpty()
+                    }.trim().ifBlank { username }
+
+                    val avatarUrl = doc.selectFirst("meta[property=\"og:image\"], .tgme_page_photo_image img, .tgme_header_avatar img")?.let { el ->
+                        if (el.tagName() == "meta") el.attr("content") else el.absUrl("src").ifBlank { el.attr("src") }
+                    }
+
+                    return ResolvedSource(
+                        name = name,
+                        websiteUrl = websiteUrl,
+                        feedUrl = feedUrlToSave,
+                        type = sourceType,
+                        avatarUrl = avatarUrl
+                    )
+                }
+                return null
             } else {
                 if (!websiteUrl.startsWith("http")) {
                     websiteUrl = "https://$websiteUrl"
@@ -184,41 +257,35 @@ object SourceResolver {
                     feedUrlToSave = discoveredFeed
                 }
                 urlToPing = feedUrlToSave
+
+                val response = httpClient.get(urlToPing)
+
+                if (response.status !in 200..299) {
+                    return null
+                }
+
+                val xmlContent = response.body
+                if (xmlContent.isBlank()) return null
+
+                val doc = Jsoup.parse(xmlContent, urlToPing, Parser.xmlParser())
+
+                if (doc.selectFirst("rss, feed, channel") == null) return null
+
+                val name = doc.select("title").firstOrNull()?.text() ?: return null
+
+                if (name.lowercase() == "welcome to rsshub!") return null
+
+                val xmlAvatarUrl = doc.selectFirst("channel > image > url, logo, icon")?.text()?.takeIf { it.isNotBlank() }
+                val avatarUrl = xmlAvatarUrl ?: findAvatarUrl(websiteUrl, httpClient, sourceType)
+
+                return ResolvedSource(
+                    name = name,
+                    websiteUrl = websiteUrl,
+                    feedUrl = feedUrlToSave,
+                    type = sourceType,
+                    avatarUrl = avatarUrl
+                )
             }
-
-            val response = httpClient.get(urlToPing)
-
-            if (response.status !in 200..299) {
-                return null
-            }
-
-            val xmlContent = response.body
-            if (xmlContent.isBlank()) return null
-
-            val doc = Jsoup.parse(xmlContent, urlToPing, Parser.xmlParser())
-
-            if (doc.selectFirst("rss, feed, channel") == null) return null
-
-            val name = doc.select("title").firstOrNull()?.text() ?: return null
-
-            if (name.lowercase() == "welcome to rsshub!") return null
-
-            val finalName = if (name.lowercase().contains("telegram")) {
-                if (name.contains("-")) name.substringBeforeLast("-").trim() else name.trim()
-            } else {
-                name
-            }
-
-            val xmlAvatarUrl = doc.selectFirst("channel > image > url, logo, icon")?.text()?.takeIf { it.isNotBlank() }
-            val avatarUrl = xmlAvatarUrl ?: findAvatarUrl(websiteUrl, httpClient, sourceType)
-
-            return ResolvedSource(
-                name = finalName,
-                websiteUrl = websiteUrl,
-                feedUrl = feedUrlToSave,
-                type = sourceType,
-                avatarUrl = avatarUrl
-            )
 
         } catch (_: Exception) {
             return null
@@ -277,7 +344,4 @@ object SourceResolver {
         return@withContext null
     }
 
-    private fun buildTelegramRssUrl(username: String): String {
-        return "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/${username.trim()}?limit=1&key=${MewsRepository.SERVER_KEY}"
-    }
 }

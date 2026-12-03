@@ -22,7 +22,6 @@ import androidx.work.WorkManager
 import com.rds.mews.MainActivity
 import com.rds.mews.R
 import com.rds.mews.core.media.MediaUrlExtractor
-import com.rds.mews.core.media.PerceptualHashUtils
 import com.rds.mews.localcore.MediaWithSource
 import com.rds.mews.localcore.SourceMessages
 import com.rds.mews.localcore.SummarizationResult
@@ -78,7 +77,8 @@ class TitlesViewModel(
         val titleId: Long,
         val initialPage: Int,
         val currentPage: Int,
-        val hasOpened: Boolean = false
+        val hasOpened: Boolean = false,
+        val isClosing: Boolean = false
     )
 
     val videoPlayerController = SharedVideoPlayerController(application.applicationContext)
@@ -450,6 +450,12 @@ class TitlesViewModel(
     fun markFullscreenMediaOpened() {
         _fullscreenMediaState.update { state ->
             if (state == null || state.hasOpened) state else state.copy(hasOpened = true)
+        }
+    }
+
+    fun startClosingFullscreenMedia() {
+        _fullscreenMediaState.update { state ->
+            state?.copy(isClosing = true)
         }
     }
 

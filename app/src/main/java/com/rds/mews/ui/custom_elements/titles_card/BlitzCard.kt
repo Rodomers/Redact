@@ -45,6 +45,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -408,6 +410,8 @@ private fun BlitzCardInnerContent(
                 }
 
                 if (hasMedia) {
+                    val isAnyImageFullOpened = clickedImageIndex != null && isActiveMediaHost
+
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -426,9 +430,9 @@ private fun BlitzCardInnerContent(
                             val mediaItem = validMedia.getOrNull(page) ?: return@HorizontalPager
                             val mediaUrl = mediaItem.mediaLink
                             val isVideo = remember(mediaUrl) { isVideoUrl(mediaUrl) }
-                            val isImageFullOpened = clickedImageIndex != null && imagePagerState.currentPage == page && isActiveMediaHost
-                            var retryCount by remember(mediaUrl) { mutableStateOf(0) }
-                            var lastRetryTime by remember(mediaUrl) { mutableStateOf(0L) }
+                            val isImageFullOpened = clickedImageIndex == page && isActiveMediaHost
+                            var retryCount by remember(mediaUrl) { mutableIntStateOf(0) }
+                            var lastRetryTime by remember(mediaUrl) { mutableLongStateOf(0L) }
                             var isLoadError by remember(mediaUrl) { mutableStateOf(false) }
                             var pageBounds by remember { mutableStateOf<Rect?>(null) }
 
@@ -557,6 +561,9 @@ private fun BlitzCardInnerContent(
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .padding(6.dp)
+                                .graphicsLayer {
+                                    alpha = if (isAnyImageFullOpened) 0f else 1f
+                                }
                         ) {
                             if (isOverlayMode && validMedia.size > 1) {
                                 DynamicPagerIndicator(
@@ -762,35 +769,43 @@ fun BlitzCarouselRow(
             )
         }
     } else {
+        var cachedHeights by remember(items, dynamicMediaUrls, config.screenWidthDp) {
+            mutableStateOf<Map<Long, Int>?>(null)
+        }
+
         SubcomposeLayout(modifier = modifier.fillMaxWidth()) { constraints ->
             val defaultCardWidthDp = (config.screenWidthDp * 0.7f).dp
             val maxCardWidthDp = (config.screenWidthDp - 48).dp
 
-            val defaultHeights = items.associate { title ->
-                val mediaForTitle = dynamicMediaUrls[title.id]
-                val filteredMedia = mediaForTitle?.filter { (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank() } ?: emptyList()
-                val hasMedia = filteredMedia.isNotEmpty()
-                val initialWidth = if (hasMedia) maxCardWidthDp else defaultCardWidthDp
+            val defaultHeights = cachedHeights ?: run {
+                val computed = items.associate { title ->
+                    val mediaForTitle = dynamicMediaUrls[title.id]
+                    val filteredMedia = mediaForTitle?.filter { (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank() } ?: emptyList()
+                    val hasMedia = filteredMedia.isNotEmpty()
+                    val initialWidth = if (hasMedia) maxCardWidthDp else defaultCardWidthDp
 
-                val measuredHeight = subcompose("measure_def_${title.id}") {
-                    BlitzCard(
-                        title = title,
-                        dateString = "",
-                        isExpanded = false,
-                        onToggleExpanded = {},
-                        onTogglePin = {},
-                        sources = null,
-                        sanitizeCopiedText = sanitizeCopiedText,
-                        dynamicMediaUrls = mediaForTitle,
-                        clickedImageIndex = null,
-                        currentImage = 0,
-                        onImageChanged = {},
-                        onImageClicked = {},
-                        customWidth = initialWidth
-                    )
-                }.firstOrNull()?.measure(Constraints(maxWidth = constraints.maxWidth))?.height ?: 0
+                    val measuredHeight = subcompose("measure_def_${title.id}") {
+                        BlitzCard(
+                            title = title,
+                            dateString = "",
+                            isExpanded = false,
+                            onToggleExpanded = {},
+                            onTogglePin = {},
+                            sources = null,
+                            sanitizeCopiedText = sanitizeCopiedText,
+                            dynamicMediaUrls = mediaForTitle,
+                            clickedImageIndex = null,
+                            currentImage = 0,
+                            onImageChanged = {},
+                            onImageClicked = {},
+                            customWidth = initialWidth
+                        )
+                    }.firstOrNull()?.measure(Constraints(maxWidth = constraints.maxWidth))?.height ?: 0
 
-                title.id to measuredHeight
+                    title.id to measuredHeight
+                }
+                cachedHeights = computed
+                computed
             }
 
             val maxItemHeightPx = defaultHeights.values.maxOrNull() ?: 0

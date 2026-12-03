@@ -122,13 +122,12 @@ class RssFetcher(
                 }
             }
 
-            if (!processedSuccessfully && isHubHealthy) {
+            if (!processedSuccessfully && isHubHealthy && MewsRepository.HUB_ADDRESS.isNotBlank()) {
                 try {
                     var fetchUrl = source.feedUrl
 
                     if (isTelegram) {
-                        val channelName = source.feedUrl.split("/").last().trim()
-                        fetchUrl = buildTelegramRssUrl(channelName)
+                        fetchUrl = buildTelegramRssUrl(source.feedUrl, limit = 500)
                         val lastUpdated = source.lastSyncTime
                         if (lastUpdated > 0L) {
                             val delta = (System.currentTimeMillis() - lastUpdated) / 1000
@@ -136,135 +135,137 @@ class RssFetcher(
                         }
                     }
 
-                    val response = httpClient.request("GET", fetchUrl, null, emptyMap())
-                    if (response.status == 200 && response.body.isNotBlank()) {
-                        val doc = Jsoup.parse(response.body, fetchUrl, Parser.xmlParser())
-                        val items = parseRssItems(doc, fetchUrl)
+                    if (fetchUrl.isNotBlank()) {
+                        val response = httpClient.request("GET", fetchUrl, null, emptyMap())
+                        if (response.status == 200 && response.body.isNotBlank()) {
+                            val doc = Jsoup.parse(response.body, fetchUrl, Parser.xmlParser())
+                            val items = parseRssItems(doc, fetchUrl)
 
-                        for (item in items) {
-                            val time = item.pubDateMillis ?: System.currentTimeMillis()
-                            if (time > maxPubTime) maxPubTime = time
+                            for (item in items) {
+                                val time = item.pubDateMillis ?: System.currentTimeMillis()
+                                if (time > maxPubTime) maxPubTime = time
 
-                            val link = item.link ?: continue
-                            if (MewsRepository.getMessageByLink(link) != null) {
-                                itemsSkipped++
-                                continue
-                            }
+                                val link = item.link ?: continue
+                                if (MewsRepository.getMessageByLink(link) != null) {
+                                    itemsSkipped++
+                                    continue
+                                }
 
-                            var text = buildMessageText(item)
-                            val mediaUrls = item.mediaUrls.toMutableSet()
+                                var text = buildMessageText(item)
+                                val mediaUrls = item.mediaUrls.toMutableSet()
 
-                            val needFullText = text.length < 300
-                            val needMedia = mediaUrls.isEmpty()
+                                val needFullText = text.length < 300
+                                val needMedia = mediaUrls.isEmpty()
 
-                            if (needFullText || needMedia) {
-                                val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), link, httpClient)
-                                if (pageDetails != null) {
-                                    if (needFullText && pageDetails.text.isNotBlank()) {
-                                        text = "${item.title ?: ""}\n\n${pageDetails.text}".trim()
-                                    }
-                                    if (needMedia && pageDetails.mediaUrls.isNotEmpty()) {
-                                        mediaUrls.addAll(pageDetails.mediaUrls)
+                                if (needFullText || needMedia) {
+                                    val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), link, httpClient)
+                                    if (pageDetails != null) {
+                                        if (needFullText && pageDetails.text.isNotBlank()) {
+                                            text = "${item.title ?: ""}\n\n${pageDetails.text}".trim()
+                                        }
+                                        if (needMedia && pageDetails.mediaUrls.isNotEmpty()) {
+                                            mediaUrls.addAll(pageDetails.mediaUrls)
+                                        }
                                     }
                                 }
+
+                                MewsRepository.addMessage(source.id, time, link, text, mediaUrls = mediaUrls.toList())
+                                itemsAdded++
                             }
 
-                            MewsRepository.addMessage(source.id, time, link, text, mediaUrls = mediaUrls.toList())
-                            itemsAdded++
-                        }
+                            if (maxPubTime > source.lastSyncTime) {
+                                MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                            }
 
-                        if (maxPubTime > source.lastSyncTime) {
-                            MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                            feedsProcessed++
+                            processedSuccessfully = true
+                        } else {
+                            errors.add("RSSHub недоступен (HTTP ${response.status}) для ${source.feedUrl}. Запуск локального скрейпинга.")
                         }
-
-                        feedsProcessed++
-                        processedSuccessfully = true
-                    } else {
-                        errors.add("RSSHub недоступен (HTTP ${response.status}) для ${source.feedUrl}. Запуск локального скрейпинга.")
                     }
                 } catch (hubException: Exception) {
                     errors.add("Ошибка обращения к RSSHub для ${source.id}: ${hubException.message}. Запуск локального скрейпинга.")
                 }
+            }
 
+            if (!processedSuccessfully) {
+                try {
+                    if (isTelegram) {
+                        val fallbackEntries = TelegramRssClient(enableProxy).buildRss(source.feedUrl, source.id, source.lastSyncTime)
+                        if (fallbackEntries.isNotEmpty()) {
+                            for (entry in fallbackEntries) {
+                                val pubTime = try { isoFormat.parse(entry.published_at)?.time ?: System.currentTimeMillis() } catch (_: Exception) { System.currentTimeMillis() }
+                                if (pubTime > maxPubTime) maxPubTime = pubTime
 
-                if (!processedSuccessfully) {
-                    try {
-                        if (isTelegram) {
-                            val fallbackEntries = TelegramRssClient().buildRss(source.feedUrl, source.id, source.lastSyncTime)
-                            if (fallbackEntries.isNotEmpty()) {
-                                for (entry in fallbackEntries) {
-                                    val pubTime = try { isoFormat.parse(entry.published_at)?.time ?: System.currentTimeMillis() } catch (_: Exception) { System.currentTimeMillis() }
-                                    if (pubTime > maxPubTime) maxPubTime = pubTime
-
-                                    if (MewsRepository.getMessageByLink(entry.url) != null) {
-                                        itemsSkipped++
-                                        continue
-                                    }
-
-                                    MewsRepository.addMessage(source.id, pubTime, entry.url, entry.content, mediaUrls = emptyList())
-                                    itemsAdded++
+                                if (MewsRepository.getMessageByLink(entry.url) != null) {
+                                    itemsSkipped++
+                                    continue
                                 }
 
-                                if (maxPubTime > source.lastSyncTime) {
-                                    MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
-                                }
-
-                                feedsProcessed++
-                                processedSuccessfully = true
+                                MewsRepository.addMessage(source.id, pubTime, entry.url, entry.content, mediaUrls = emptyList())
+                                itemsAdded++
                             }
-                        } else {
-                            val response = httpClient.request("GET", source.feedUrl, null, emptyMap())
-                            if (response.status == 200 && response.body.isNotBlank()) {
-                                val doc = Jsoup.parse(response.body, source.feedUrl, Parser.xmlParser())
-                                val items = parseRssItems(doc, source.feedUrl)
-                                for (item in items) {
-                                    val time = item.pubDateMillis ?: System.currentTimeMillis()
-                                    if (time > maxPubTime) maxPubTime = time
 
-                                    val link = item.link ?: continue
-                                    if (MewsRepository.getMessageByLink(link) != null) {
-                                        itemsSkipped++
-                                        continue
-                                    }
+                            if (maxPubTime > source.lastSyncTime) {
+                                MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                            }
 
-                                    var text = buildMessageText(item)
-                                    val mediaUrls = item.mediaUrls.toMutableSet()
+                            feedsProcessed++
+                            processedSuccessfully = true
+                        }
+                    } else {
+                        val response = httpClient.request("GET", source.feedUrl, null, emptyMap())
+                        if (response.status == 200 && response.body.isNotBlank()) {
+                            val doc = Jsoup.parse(response.body, source.feedUrl, Parser.xmlParser())
+                            val items = parseRssItems(doc, source.feedUrl)
+                            for (item in items) {
+                                val time = item.pubDateMillis ?: System.currentTimeMillis()
+                                if (time > maxPubTime) maxPubTime = time
 
-                                    val needFullText = text.length < 300
-                                    val needMedia = mediaUrls.isEmpty()
+                                val link = item.link ?: continue
+                                if (MewsRepository.getMessageByLink(link) != null) {
+                                    itemsSkipped++
+                                    continue
+                                }
 
-                                    if (needFullText || needMedia) {
-                                        val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), link, httpClient)
-                                        if (pageDetails != null) {
-                                            if (needFullText && pageDetails.text.isNotBlank()) {
-                                                text = "${item.title ?: ""}\n\n${pageDetails.text}".trim()
-                                            }
-                                            if (needMedia && pageDetails.mediaUrls.isNotEmpty()) {
-                                                mediaUrls.addAll(pageDetails.mediaUrls)
-                                            }
+                                var text = buildMessageText(item)
+                                val mediaUrls = item.mediaUrls.toMutableSet()
+
+                                val needFullText = text.length < 300
+                                val needMedia = mediaUrls.isEmpty()
+
+                                if (needFullText || needMedia) {
+                                    val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), link, httpClient)
+                                    if (pageDetails != null) {
+                                        if (needFullText && pageDetails.text.isNotBlank()) {
+                                            text = "${item.title ?: ""}\n\n${pageDetails.text}".trim()
+                                        }
+                                        if (needMedia && pageDetails.mediaUrls.isNotEmpty()) {
+                                            mediaUrls.addAll(pageDetails.mediaUrls)
                                         }
                                     }
-
-                                    MewsRepository.addMessage(source.id, time, link, text, mediaUrls = mediaUrls.toList())
-                                    itemsAdded++
                                 }
 
-                                if (maxPubTime > source.lastSyncTime) {
-                                    MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
-                                }
-
-                                feedsProcessed++
-                                processedSuccessfully = true
+                                MewsRepository.addMessage(source.id, time, link, text, mediaUrls = mediaUrls.toList())
+                                itemsAdded++
                             }
+
+                            if (maxPubTime > source.lastSyncTime) {
+                                MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                            }
+
+                            feedsProcessed++
+                            processedSuccessfully = true
                         }
-                    } catch (fallbackException: Exception) {
-                        errors.add("Критический сбой всех 3 уровней парсинга для источника ${source.id}: ${fallbackException.message}")
-                    } finally {
-                        MewsRepository.messageTimeKill(864000)
                     }
+                } catch (fallbackException: Exception) {
+                    errors.add("Критический сбой всех 3 уровней парсинга для источника ${source.id}: ${fallbackException.message}")
                 }
             }
         }
+
+        MewsRepository.messageTimeKill(864000)
+
         return FetchResult(feedsProcessed, itemsAdded, itemsSkipped, feedsNotModified, errors)
     }
 
@@ -279,17 +280,19 @@ class RssFetcher(
         val maxAgeMillis = maxTimeHours * 60 * 60 * 1000L
         var fetchUrl = source.feedUrl
 
-        if (SourceType.fromId(source.sourceType) == SourceType.TELEGRAM) {
-            val channelName = fetchUrl.split("/").last().trim()
-            fetchUrl = buildTelegramRssUrl(channelName)
-        }
-
-        val headers = mutableMapOf<String, String>()
-        source.etagHash?.let { etag ->
-            headers["If-None-Match"] = etag
-        }
-
         try {
+            if (SourceType.fromId(source.sourceType) == SourceType.TELEGRAM) {
+                fetchUrl = buildTelegramRssUrl(source.feedUrl, limit = 500)
+                if (fetchUrl.isBlank()) {
+                    throw RuntimeException("RSSHub server address not configured")
+                }
+            }
+
+            val headers = mutableMapOf<String, String>()
+            source.etagHash?.let { etag ->
+                headers["If-None-Match"] = etag
+            }
+
             val response = httpClient.request("GET", fetchUrl, null, headers)
 
             if (response.status == 304) return emptyList()
@@ -339,7 +342,8 @@ class RssFetcher(
 
         } catch (e: Exception) {
             if (SourceType.fromId(source.sourceType) == SourceType.TELEGRAM) {
-                val fallbackEntries = TelegramRssClient().buildRss(source.feedUrl, source.id, source.lastSyncTime)
+                val syncCutoff = if (cursorTimeMs > 0L) cursorTimeMs else source.lastSyncTime
+                val fallbackEntries = TelegramRssClient(enableProxy).buildRss(source.feedUrl, source.id, syncCutoff)
                 return fallbackEntries.filter { entry ->
                     try {
                         val zdt = ZonedDateTime.parse(entry.published_at, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
@@ -554,6 +558,11 @@ object HtmlExtractorFallback {
     }
 }
 
-fun buildTelegramRssUrl(username: String): String {
-    return "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/${username.trim()}?limit=500&key=${MewsRepository.SERVER_KEY}"
+fun buildTelegramRssUrl(rawUsername: String, limit: Int = 500): String {
+    if (MewsRepository.HUB_ADDRESS.isBlank()) return ""
+    val cleanUsername = when {
+        rawUsername.startsWith("@") -> rawUsername.drop(1)
+        else -> rawUsername.trimEnd('/').split("/").last().substringBefore("?")
+    }.trim()
+    return "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/$cleanUsername?limit=$limit&key=${MewsRepository.SERVER_KEY}"
 }

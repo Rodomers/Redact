@@ -37,6 +37,7 @@ class NetworkMonitor(context: Context) {
         serverKey: String,
         enableProxy: Boolean = false
     ): Boolean = coroutineScope {
+        if (hubAddress.isBlank()) return@coroutineScope false
         val httpClient = SharedHttpClient.createInstance(hubAddress, serverKey, enableProxy)
         try {
             val res = httpClient.get("http://$hubAddress/?key=$serverKey")
@@ -53,6 +54,7 @@ class NetworkMonitor(context: Context) {
         serverKey: String,
         enableProxy: Boolean = false
     ): Boolean = coroutineScope {
+        if (minifluxAddress.isBlank()) return@coroutineScope false
         val httpClient = SharedHttpClient.createInstance(minifluxAddress, serverKey, enableProxy)
         try {
             val addr = minifluxAddress.trim().removeSuffix("/")
@@ -72,6 +74,7 @@ class NetworkMonitor(context: Context) {
         serverKey: String,
         enableProxy: Boolean = false
     ): Boolean = coroutineScope {
+        if (hubAddress.isBlank() && minifluxAddress.isBlank()) return@coroutineScope false
         val hubDeferred = async(Dispatchers.IO) { checkHubHealth(hubAddress, serverKey, enableProxy) }
         val parserDeferred = async(Dispatchers.IO) { checkParserHealth(minifluxAddress, serverKey, enableProxy) }
         hubDeferred.await() && parserDeferred.await()

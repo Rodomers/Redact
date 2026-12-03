@@ -144,6 +144,7 @@ fun FullScreenImageViewer(
     imageBoundsMap: Map<Int, Rect>,
     videoPlayerController: SharedVideoPlayerController,
     onOpened: () -> Unit,
+    onClosing: () -> Unit = {},
     onClose: () -> Unit,
     onPageChanged: (Int) -> Unit,
     setShowImages: (Long, Boolean) -> Unit,
@@ -285,6 +286,7 @@ fun FullScreenImageViewer(
         val closeWithAnimation: () -> Unit = {
             if (!isClosing) {
                 isClosing = true
+                onClosing()
                 videoPlayerState.pause(persistUserChoice = false)
                 coroutineScope.launch {
                     if (dynamicMediaUrls.isNotEmpty()) {
@@ -869,6 +871,9 @@ fun FullScreenImageViewer(
                     .align(Alignment.BottomStart)
                     .padding(bottom = 24.dp)
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        alpha = ((transitionAnim.value - 0.25f) / 0.75f).coerceIn(0f, 1f)
+                    }
             ) {
                 Box(
                     modifier = Modifier.fillMaxWidth(),

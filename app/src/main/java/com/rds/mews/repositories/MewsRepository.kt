@@ -1034,6 +1034,9 @@ object MewsRepository {
     }
 
     suspend fun checkServersHealth(): Boolean {
+        if (HUB_ADDRESS.isBlank() && MINIFLUX_ADDRESS.isBlank()) {
+            return false
+        }
         val enableProxy = proxyEnabled.first()
         val isHealthy = networkMonitor.checkServersHealth(
             HUB_ADDRESS,

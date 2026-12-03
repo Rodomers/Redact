@@ -50,9 +50,8 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
             val messageElements = doc.select(".tgme_widget_message")
             if (messageElements.isEmpty()) break
 
-            var pageAddedCount = 0
             var minPostIdOnPage: Long? = null
-            var reachedLastSync = false
+            var maxMsgTimeOnPage: Long? = null
 
             for (msgEl in messageElements) {
                 val dataPost = msgEl.attr("data-post")
@@ -74,23 +73,36 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
                 val datetime = timeEl?.attr("datetime").orEmpty()
                 val msgTime = if (datetime.isNotBlank()) parseIsoDate(datetime) else 0L
 
-                if (lastSyncTimeMs > 0L && msgTime in 1..lastSyncTimeMs) {
-                    reachedLastSync = true
+                if (msgTime > 0L) {
+                    maxMsgTimeOnPage = if (maxMsgTimeOnPage == null) msgTime else maxOf(maxMsgTimeOnPage, msgTime)
+                }
+
+                if (lastSyncTimeMs > 0L && msgTime > 0L && msgTime <= lastSyncTimeMs) {
                     continue
                 }
 
                 val textEl = msgEl.selectFirst(".tgme_widget_message_text")
-                val text = textEl?.text()?.trim().orEmpty()
+                var text = textEl?.text()?.trim().orEmpty()
+                if (text.isBlank()) {
+                    val photoEl = msgEl.selectFirst(".tgme_widget_message_photo_wrap")
+                    val videoEl = msgEl.selectFirst(".tgme_widget_message_video_wrap, .tgme_widget_message_roundvideo_wrap")
+                    if (photoEl != null || videoEl != null) {
+                        text = "[Медиасообщение]"
+                    }
+                }
 
                 if (text.isNotEmpty()) {
                     val title = if (text.length > 50) text.substring(0, 47) + "..." else text
                     seenLinks.add(messageUrl)
                     messages.add(RssItem(title, messageUrl, datetime, text))
-                    pageAddedCount++
                 }
             }
 
-            if (reachedLastSync || pageAddedCount == 0 || minPostIdOnPage == null) break
+            if (minPostIdOnPage == null) break
+
+            if (lastSyncTimeMs > 0L && maxMsgTimeOnPage != null && maxMsgTimeOnPage <= lastSyncTimeMs) {
+                break
+            }
 
             currentUrl = "$cleanBaseUrl?before=$minPostIdOnPage"
         }
