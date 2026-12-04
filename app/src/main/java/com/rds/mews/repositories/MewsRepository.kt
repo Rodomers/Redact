@@ -101,6 +101,7 @@ object MewsRepository {
     lateinit var saveUnreadTitles: StateFlow<Boolean>
     lateinit var enableUpdateNotification: StateFlow<Boolean>
     lateinit var enableEventsNotification: StateFlow<Boolean>
+    lateinit var useThemesPriority: StateFlow<Boolean>
 
     lateinit var doNotBlockSources: StateFlow<Boolean>
 
@@ -135,7 +136,6 @@ object MewsRepository {
     val showSummaryTooltip = _showSummaryTooltip.asStateFlow()
 
     private val _tooltipQueue = MutableStateFlow<List<TooltipOptions>>(emptyList())
-    val tooltipQueue = _tooltipQueue.asStateFlow()
     val tooltipEvents: Flow<TooltipOptions> = _tooltipQueue.mapNotNull { it.firstOrNull() }
 
     private val tooltipQueueLock = Any()
@@ -238,6 +238,7 @@ object MewsRepository {
         titlesAutoUpdateFrequency = createSettingFlow({ it.titlesAutoUpdateFrequency }, AutoUpdateFrequency.FREQ_24)
         sanitizeCopiedText = createSettingFlow( { it.sanitizeCopiedText }, false)
         saveUnreadTitles = createSettingFlow( { it.saveUnreadTitles }, false)
+        useThemesPriority = createSettingFlow( { it.useThemesPriority }, false)
         enableUpdateNotification = createSettingFlow( { it.enableUpdateNotification }, false)
         enableEventsNotification = createSettingFlow( { it.enableBurstNotification }, false )
         llmModel = createSettingFlow({ it.llmModel }, GeminiModelOption.FLASH_LATEST)
@@ -1217,46 +1218,72 @@ object MewsRepository {
         }
     }
 
+    fun setUseThemesPriority(value: Boolean) {
+        externalScope.launch(Dispatchers.IO) {
+            settingsManager.updateSettings { it.copy(useThemesPriority = value) }
+        }
+    }
+
     fun deleteMessageById(id: Long) {
         externalScope.launch {
             messageDao.deleteById(id)
         }
     }
 
-    suspend fun fetchAndCacheMediaForMessages(messages: List<Message>): List<MediaWithSource> = withContext(Dispatchers.IO) {
-        val result = mutableListOf<MediaWithSource>()
+    suspend fun fetchAndCacheMediaForMessages(messages: List<Message>): List<MediaWithSource> = coroutineScope {
         val telegramLinks = messages.filter { it.link.contains("t.me") }
         val websiteLinks = messages.filter { !it.link.contains("t.me") }
 
-        if (telegramLinks.isNotEmpty()) {
+        val telegramDeferreds = if (telegramLinks.isNotEmpty()) {
             val scraper = com.rds.mews.core.TelegramRssClient(proxyEnabled.value)
-            telegramLinks.forEach { message ->
-                try {
-                    val scraped = scraper.scrapeEmbedMedia(message.link)
-                    if (scraped.isNotEmpty()) {
-                        val deduped = MediaUrlExtractor.deduplicateUrls(scraped)
-                        deduped.forEach { url -> result.add(MediaWithSource(url, message)) }
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        if (websiteLinks.isNotEmpty()) {
-            com.rds.mews.core.SharedHttpClient.createInstance(HUB_ADDRESS, SERVER_KEY, enableProxy = proxyEnabled.value).use { httpClient ->
-                websiteLinks.forEach { message ->
+            telegramLinks.map { message ->
+                async(Dispatchers.IO) {
                     try {
-                        val pageDetails = com.rds.mews.core.parser.HtmlExtractorFallback.fetchPageDetails(getAppContext(), message.link, httpClient)
-                        if (pageDetails != null && pageDetails.mediaUrls.isNotEmpty()) {
-                            val mediaUrls = pageDetails.mediaUrls
-                            messageDao.updateMediaUrls(message.id, mediaUrls)
-                            mediaUrls.forEach { url -> result.add(MediaWithSource(url, message)) }
-                        }
-                    } catch (_: Exception) {}
+                        withTimeoutOrNull(3000L.milliseconds) {
+                            val scraped = scraper.scrapeEmbedMedia(message.link)
+                            if (scraped.isNotEmpty()) {
+                                MediaUrlExtractor.deduplicateUrls(scraped).map { url -> MediaWithSource(url, message) }
+                            } else emptyList()
+                        } ?: emptyList()
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        emptyList()
+                    }
                 }
             }
+        } else emptyList()
+
+        val websiteHttpClient = if (websiteLinks.isNotEmpty()) {
+            com.rds.mews.core.SharedHttpClient.createInstance(HUB_ADDRESS, SERVER_KEY, enableProxy = proxyEnabled.value)
+        } else null
+
+        val websiteDeferreds = if (websiteLinks.isNotEmpty() && websiteHttpClient != null) {
+            websiteLinks.map { message ->
+                async(Dispatchers.IO) {
+                    try {
+                        withTimeoutOrNull(3500L.milliseconds) {
+                            val pageDetails = com.rds.mews.core.parser.HtmlExtractorFallback.fetchPageDetails(getAppContext(), message.link, websiteHttpClient)
+                            if (pageDetails != null && pageDetails.mediaUrls.isNotEmpty()) {
+                                val mediaUrls = pageDetails.mediaUrls
+                                messageDao.updateMediaUrls(message.id, mediaUrls)
+                                mediaUrls.map { url -> MediaWithSource(url, message) }
+                            } else emptyList()
+                        } ?: emptyList()
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        emptyList()
+                    }
+                }
+            }
+        } else emptyList()
+
+        val scrapedMedia = try {
+            (telegramDeferreds + websiteDeferreds).awaitAll().flatten()
+        } finally {
+            websiteHttpClient?.close()
         }
 
-        val dedupedUrlMedia = MediaUrlExtractor.deduplicateMediaWithSource(result)
+        val dedupedUrlMedia = MediaUrlExtractor.deduplicateMediaWithSource(scrapedMedia)
         deduplicateMediaWithDHash(dedupedUrlMedia)
     }
 

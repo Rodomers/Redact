@@ -44,7 +44,7 @@ class MewsImageLoaderFactory(private val context: Context) : ImageLoaderFactory 
             .diskCache {
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("mews_image_cache"))
-                    .maxSizeBytes(1024 * 1024 * 150)
+                    .maxSizeBytes(1024 * 1024 * 75)
                     .build()
             }
             .diskCachePolicy(CachePolicy.ENABLED)

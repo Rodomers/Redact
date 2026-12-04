@@ -93,6 +93,7 @@ data class AppSettings(
     val updatingState: String = "off",
     val updatingProgress: Float = 0f,
     val lastTitlesUpdate: Long = 0L,
+    val useThemesPriority: Boolean = false,
     val bannedNews: Set<String> = emptySet(),
     val lastError: SavedError? = null,
 

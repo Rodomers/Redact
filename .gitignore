@@ -32,3 +32,6 @@ gradle.properties
 
 # Log files
 *.log
+
+# Keys
+/app/src/main/cpp/mews.cpp

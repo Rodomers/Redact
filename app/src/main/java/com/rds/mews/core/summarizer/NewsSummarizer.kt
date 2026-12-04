@@ -106,7 +106,7 @@ class NewsSummarizer(private val llm: LLMClient) {
         const val RANK_LENGTH_WEIGHT = 0.35
         const val RANK_VOLUME_WEIGHT = 0.30
         const val RANK_LLM_WEIGHT = 0.25
-        const val RANK_BURST_WEIGHT = 1.0
+        const val RANK_BURST_WEIGHT = 2.0
 
         private const val TOPIC_TOKEN_LIMIT = 6000
         private const val TOPIC_MAX_MESSAGES_LIMIT = 30
@@ -1111,8 +1111,10 @@ class NewsSummarizer(private val llm: LLMClient) {
                     MewsRepository.addTheme(canonicalTag)
                 }
 
+                val isPriorityUsed = MewsRepository.useThemesPriority.first()
+
                 val baseDampedWeight = topic.weight * 0.8
-                val priorityMultiplier = if (place > 0) {
+                val priorityMultiplier = if (place > 0 && isPriorityUsed) {
                     1.0 + (0.35 / (1.0 + 0.15 * (place - 1)))
                 } else {
                     1.0
@@ -1260,27 +1262,32 @@ class NewsSummarizer(private val llm: LLMClient) {
 
         val rawScoredTopics = topics.map { topic ->
             async(Dispatchers.Default) {
-                val wLlm = topic.weight.coerceIn(1, 10).toDouble()
-                val n = (topic.ids?.size ?: 1).coerceAtLeast(1).toDouble()
+                val matchingClusters = burstClusters.filter { cluster ->
+                    isClusterMatchingTopic(cluster.keywords, topic.keywords)
+                }
+
+                val peakZ = matchingClusters.maxOfOrNull { it.peakZScore } ?: 0.0
+                val burstMessageIds = matchingClusters.flatMap { it.messageIds }.distinct()
+                val mergedIds = if (burstMessageIds.isNotEmpty()) {
+                    (topic.ids.orEmpty() + burstMessageIds).distinct()
+                } else {
+                    topic.ids
+                }
+                val updatedTopic = if (mergedIds != topic.ids) topic.copy(ids = mergedIds) else topic
+
+                val wLlm = updatedTopic.weight.coerceIn(1, 10).toDouble()
+                val n = (updatedTopic.ids?.size ?: 1).coerceAtLeast(1).toDouble()
                 val sVol = kotlin.math.min(10.0, 1.0 + 9.0 * (kotlin.math.ln(n) / ln15).coerceAtLeast(0.0))
 
-                val topicMessages = topic.ids?.mapNotNull { rawMessagesMap[it] } ?: emptyList()
+                val topicMessages = updatedTopic.ids?.mapNotNull { rawMessagesMap[it] } ?: emptyList()
                 val totalCharCount = if (topicMessages.isNotEmpty()) {
                     topicMessages.sumOf { it.cleanText.length }
                 } else {
-                    (topic.ids?.size ?: 1) * 200
+                    (updatedTopic.ids?.size ?: 1) * 200
                 }
 
                 val charRatio = (totalCharCount.toDouble() / 100.0).coerceAtLeast(1.0)
                 val sLength = kotlin.math.min(10.0, 1.0 + 9.0 * (kotlin.math.ln(charRatio) / ln50).coerceAtLeast(0.0))
-
-                val peakZ = burstClusters
-                    .filter { cluster ->
-                        cluster.keywords.any { ck ->
-                            topic.keywords.any { tk -> TextComparator.areSimilar(ck, tk, 0.8f) }
-                        }
-                    }
-                    .maxOfOrNull { it.peakZScore } ?: 0.0
 
                 val sBurst = kotlin.math.min(10.0, kotlin.math.max(0.0, peakZ) * RANK_BURST_WEIGHT)
 
@@ -1288,7 +1295,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                         (sVol * RANK_VOLUME_WEIGHT) +
                         (wLlm * RANK_LLM_WEIGHT) +
                         sBurst
-                topic to rawScore
+                updatedTopic to rawScore
             }
         }.awaitAll()
 
@@ -1300,6 +1307,44 @@ class NewsSummarizer(private val llm: LLMClient) {
                 val scaledWeight = ((rawScore / maxRawScore) * 10.0).roundToInt().coerceIn(1, 10)
                 topic.copy(weight = scaledWeight)
             }
+    }
+
+    private suspend fun isClusterMatchingTopic(clusterKeywords: List<String>, topicKeywords: List<String>): Boolean {
+        if (clusterKeywords.isEmpty() || topicKeywords.isEmpty()) return false
+
+        val topicExpanded = topicKeywords.flatMap { word ->
+            try {
+                (KeywordStatsRepository.getStringAliases(word) + word).distinct()
+            } catch (_: Throwable) {
+                listOf(word)
+            }
+        }.map { it.lowercase() }
+
+        val clusterExpanded = clusterKeywords.flatMap { word ->
+            try {
+                (KeywordStatsRepository.getStringAliases(word) + word).distinct()
+            } catch (_: Throwable) {
+                listOf(word)
+            }
+        }.map { it.lowercase() }
+
+        if (topicExpanded.any { tk -> clusterExpanded.contains(tk) }) {
+            return true
+        }
+
+        for (tk in topicExpanded) {
+            for (ck in clusterExpanded) {
+                val minLen = minOf(tk.length, ck.length)
+                val maxLen = maxOf(tk.length, ck.length)
+                if (maxLen > 0 && (maxLen - minLen).toDouble() / maxLen <= 0.25) {
+                    if (TextComparator.areSimilar(ck, tk, 0.8f)) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
     }
 
     private suspend fun mergeIntoGlobal(newTopics: List<Topics>, globalCache: MutableList<Topics>) {
@@ -1559,7 +1604,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                 ИНСТРУКЦИИ:
                 1. СТРУКТУРА И ФАКТУРА:
                    - Сохраняй всю фактуру оригиналов (цифры, имена, даты, суммы, должности и термины). Поверхностные обобщения запрещены. Материал должен строго раскрывать темы, указанные в 'keywords'.
-                   - Верхний порог объема — до 500–600 слов. Формируй естественный объем текста строго на основе полноты исходной фактуры.
+                   - Разбивай текст на несколько абзацев, если его объём достаточно большой.
+                   - Оптимальный объём текста - 150-300 слов. Если информации много — до 500–600 слов. Формируй естественный объем текста строго на основе полноты исходной фактуры.
                    - Не сжимай насыщенный фактами материал в куцые 3-4 предложения.
                    - Если requires_update_header = true: пиши ТОЛЬКО дополнение (свежие факты, отсутствующие в предыстории).
                 2.СТИЛЬ И РИТМ: Связный глубокий нарратив без канцелярита. Чередуй короткие и сложные предложения. Активный залог вместо страдательного («суд оштрафовал», а не «был наложен штраф»). Ключевые цитаты — прямой речью в кавычках («»).

@@ -120,7 +120,7 @@ class LLMClient(
 
         val config = customConfig ?: GenerationConfig(
             temperature = 0.5,
-            maxOutputTokens = 8192,
+            maxOutputTokens = 32768,
             responseMimeType = "application/json"
         )
 

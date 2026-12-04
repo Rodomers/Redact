@@ -1080,6 +1080,11 @@ private fun ExpandedCardContent(
                                             val mediaUrl = mediaItem.mediaLink
                                             val isVideo = remember(mediaUrl) { isVideoUrl(mediaUrl) }
                                             val isImageFullOpened = clickedImageIndex == pageIndex
+                                            val imageAlpha by animateFloatAsState(
+                                                targetValue = if (isImageFullOpened) 0f else 1f,
+                                                animationSpec = tween(durationMillis = 200),
+                                                label = "titlesCardImageAlpha"
+                                            )
                                             var retryCount by remember(mediaUrl) { mutableStateOf(0) }
                                             var lastRetryTime by remember(mediaUrl) { mutableStateOf(0L) }
                                             var isLoadError by remember(mediaUrl) { mutableStateOf(false) }
@@ -1172,8 +1177,7 @@ private fun ExpandedCardContent(
                                                             modifier = Modifier
                                                                 .fillMaxSize()
                                                                 .graphicsLayer {
-                                                                    alpha =
-                                                                        if (isImageFullOpened) 0f else 1f
+                                                                    alpha = imageAlpha
                                                                 },
                                                             contentScale = ContentScale.Fit
                                                         )

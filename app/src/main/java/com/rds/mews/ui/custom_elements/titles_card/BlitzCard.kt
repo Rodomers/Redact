@@ -5,6 +5,7 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -411,6 +412,11 @@ private fun BlitzCardInnerContent(
 
                 if (hasMedia) {
                     val isAnyImageFullOpened = clickedImageIndex != null && isActiveMediaHost
+                    val anyImageAlpha by animateFloatAsState(
+                        targetValue = if (isAnyImageFullOpened) 0f else 1f,
+                        animationSpec = tween(durationMillis = 200),
+                        label = "blitzAnyImageAlpha"
+                    )
 
                     Box(
                         modifier = Modifier
@@ -431,6 +437,11 @@ private fun BlitzCardInnerContent(
                             val mediaUrl = mediaItem.mediaLink
                             val isVideo = remember(mediaUrl) { isVideoUrl(mediaUrl) }
                             val isImageFullOpened = clickedImageIndex == page && isActiveMediaHost
+                            val imageAlpha by animateFloatAsState(
+                                targetValue = if (isImageFullOpened) 0f else 1f,
+                                animationSpec = tween(durationMillis = 200),
+                                label = "blitzImageAlpha"
+                            )
                             var retryCount by remember(mediaUrl) { mutableIntStateOf(0) }
                             var lastRetryTime by remember(mediaUrl) { mutableLongStateOf(0L) }
                             var isLoadError by remember(mediaUrl) { mutableStateOf(false) }
@@ -530,7 +541,7 @@ private fun BlitzCardInnerContent(
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .graphicsLayer {
-                                                    alpha = if (isImageFullOpened) 0f else 1f
+                                                    alpha = imageAlpha
                                                 },
                                             contentScale = ContentScale.Fit
                                         )
@@ -562,7 +573,7 @@ private fun BlitzCardInnerContent(
                                 .fillMaxWidth()
                                 .padding(6.dp)
                                 .graphicsLayer {
-                                    alpha = if (isAnyImageFullOpened) 0f else 1f
+                                    alpha = anyImageAlpha
                                 }
                         ) {
                             if (isOverlayMode && validMedia.size > 1) {

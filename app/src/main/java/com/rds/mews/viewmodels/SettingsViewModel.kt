@@ -102,6 +102,9 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
 
     val filterTopics: StateFlow<Boolean> = repository.filterTopics
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    
+    val useThemesPriority: StateFlow<Boolean> = repository.useThemesPriority
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val currentLlm: StateFlow<GeminiModelOption> = repository.llmModel
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), defaultGeminiModel)
@@ -257,6 +260,8 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     fun setTitlesKeeping(value: TitlesKeeping) = viewModelScope.launch { repository.setTitlesKeeping(value) }
 
     fun setThemePlace(theme: String, newPlace: Int) = viewModelScope.launch { repository.setThemePlace(theme, newPlace) }
+
+    fun setUseThemesPriority(value: Boolean) = viewModelScope.launch { repository.setUseThemesPriority(value) }
 
     fun setRssUpdateInterval(context: Context, value: Int) {
         viewModelScope.launch {

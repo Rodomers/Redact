@@ -92,6 +92,7 @@ fun SettingsScreen(
     val groupStates by viewModel.groupStates.collectAsStateWithLifecycle()
 
     val themes by viewModel.currentThemes.collectAsStateWithLifecycle()
+    val useThemesPriority by viewModel.useThemesPriority.collectAsStateWithLifecycle()
 
     val showDates by viewModel.showDates.collectAsStateWithLifecycle()
     val compactTab by viewModel.compactTabBar.collectAsStateWithLifecycle()
@@ -125,6 +126,7 @@ fun SettingsScreen(
 
     val state = SettingsUiState(
         themes = themes,
+        useThemesPriority = useThemesPriority,
         autoUpdateScreenOpened = autoupdateScreenOpened,
         bannedNewsScreenOpened = bannedNewsScreenOpened,
         geminiKeyScreenOpened = geminiScreenOpened,
@@ -173,6 +175,7 @@ fun SettingsScreen(
     val functions = remember {
         SettingsUiFunctions(
             setThemePlace = viewModel::setThemePlace,
+            setUseThemesPriority = viewModel::setUseThemesPriority,
             setAutoupdateScreen = viewModel::setAutoupdateScreen,
             setBannedNewsScreen = viewModel::setBannedNewsScreen,
             setGeminiScreenOpened = viewModel::setGeminiScreen,
@@ -590,6 +593,13 @@ fun SettingsGrid(
             },
             sheetState = screensState,
             scope = screenScope,
+            additionalFooterItem = {
+                SettingsItem(
+                    text = stringResource(R.string.settings_use_themes_priority)
+                ) {
+                    CustomSwitch(state.useThemesPriority, { functions.setUseThemesPriority(it) })
+                }
+            },
             title = stringResource(R.string.settings_themes)
         )
     }

@@ -11,13 +11,16 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetState
@@ -59,6 +62,7 @@ fun ReorderableButtonsBottomSheet(
     sheetState: SheetState,
     scope: CoroutineScope,
     title: String = stringResource(R.string.settings_themes),
+    additionalFooterItem: @Composable (() -> Unit)? = null,
     maxHeight: Dp = 500.dp
 ) {
     var itemsList by remember(items) {
@@ -91,40 +95,50 @@ fun ReorderableButtonsBottomSheet(
         maxHeight = maxHeight,
         stickyHeaderText = title,
         footer = { closeSheet ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 16.dp),
-                horizontalArrangement = Arrangement.End
+            Column(modifier = Modifier
+                .fillMaxWidth()
+                .wrapContentHeight()
+                .padding(top = 8.dp)
             ) {
-                CustomTextButton(
-                    inputs = TextButtonInputs(
-                        text = stringResource(R.string.cancel),
-                        action = { closeSheet() }
+                if (additionalFooterItem != null) {
+                    additionalFooterItem()
+                    Spacer(Modifier.height(16.dp))
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    CustomTextButton(
+                        inputs = TextButtonInputs(
+                            text = stringResource(R.string.cancel),
+                            action = { closeSheet() }
+                        )
                     )
-                )
 
-                Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
 
-                CustomTextButton(
-                    inputs = TextButtonInputs(
-                        text = stringResource(R.string.settings_sheet_api_save),
-                        action = {
-                            var currentPlace = 1
-                            itemsList.forEach { name ->
-                                if (selectedKeys.contains(name)) {
-                                    onSavePositions(name, currentPlace)
-                                    currentPlace++
-                                } else {
-                                    onSavePositions(name, 0)
+                    CustomTextButton(
+                        inputs = TextButtonInputs(
+                            text = stringResource(R.string.settings_sheet_api_save),
+                            action = {
+                                var currentPlace = 1
+                                itemsList.forEach { name ->
+                                    if (selectedKeys.contains(name)) {
+                                        onSavePositions(name, currentPlace)
+                                        currentPlace++
+                                    } else {
+                                        onSavePositions(name, 0)
+                                    }
                                 }
+                                closeSheet()
                             }
-                            closeSheet()
-                        }
-                    ),
-                    shape = Shapes.large,
-                    defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer
-                )
+                        ),
+                        shape = Shapes.large,
+                        defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer
+                    )
+                }
             }
         },
         content = { _ ->

@@ -5,7 +5,7 @@ import kotlin.math.sqrt
 
 class BurstDetector {
     companion object {
-        private const val MIN_WINDOW_TOKENS = 1000
+        private const val MIN_WINDOW_TOKENS = 100
         private const val BURST_Z_THRESHOLD = 3.1
         private const val BURST_IDF_MULTIPLIER = 1.5f
         private const val COLD_START_ABSOLUTE_THRESHOLD = 4.0
@@ -34,7 +34,7 @@ class BurstDetector {
     ): List<BurstResult> {
         if (totalWindowWords < MIN_WINDOW_TOKENS) {
             return windowData.map { item ->
-                val baseIdf = repository.getSmoothedIdf(item.word, totalNews)
+                val baseIdf = try { repository.getSmoothedIdf(item.word, totalNews) } catch (_: Throwable) { 1.0f }
                 BurstResult(
                     word = item.word,
                     baseIdf = baseIdf,
@@ -47,13 +47,13 @@ class BurstDetector {
 
         val results = mutableListOf<BurstResult>()
         for (item in windowData) {
-            val baseIdf = repository.getSmoothedIdf(item.word, totalNews)
+            val baseIdf = try { repository.getSmoothedIdf(item.word, totalNews) } catch (_: Throwable) { 1.0f }
 
             val sourceFactor = calculateSourceDiversification(item.uniqueDomainsCount)
 
             val adjustedFreq = item.count.toDouble() * sourceFactor
 
-            val stat = repository.getWordStat(item.word)
+            val stat = try { repository.getWordStat(item.word) } catch (_: Throwable) { null }
             val isBurst: Boolean
             val zScore: Double
 

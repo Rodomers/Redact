@@ -13,7 +13,7 @@ enum class BatchMode(
 ) {
     RAW_ITEMS(60),
     BLITZ_TOPICS(20),
-    BASE_TOPICS(20)
+    BASE_TOPICS(10)
 }
 
 class BatchController {

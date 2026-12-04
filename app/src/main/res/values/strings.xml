@@ -65,6 +65,7 @@
     <string name="settings_titles_auto_update">Topics autoupdate</string>
     <string name="settings_banned_news">Blocked news</string>
     <string name="settings_themes">Themes priority</string>
+    <string name="settings_use_themes_priority">Use priority</string>
     <string name="settings_unban_new_button">Unban news button</string>
     <string name="settings_titles_alarm_update">Turn on autoupdate</string>
     <string name="settings_titles_update_time">Update time</string>
@@ -158,8 +159,8 @@
     <string name="titles_card_continued">To be continued…</string>
     <string name="titles_card_release">Release to read more</string>
     <plurals name="titles_card_sources">
-        <item quantity="one">%d source</item>
-        <item quantity="other">%d sources</item>
+        <item quantity="one">%d message</item>
+        <item quantity="other">%d messages</item>
     </plurals>
 
     <string name="update">Update</string>

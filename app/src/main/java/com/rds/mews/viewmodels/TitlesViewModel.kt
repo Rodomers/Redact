@@ -39,6 +39,8 @@ import com.rds.mews.localcore.requestNotificationPermission
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.settings_manager.SummarizationErrorType
 import com.rds.mews.ui.custom_elements.image_viewer.SharedVideoPlayerController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
@@ -60,6 +62,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.milliseconds
 
 class TitlesViewModel(
@@ -127,6 +130,8 @@ class TitlesViewModel(
 
     private val _failedMediaTitleIds = MutableStateFlow<Set<Long>>(emptySet())
     val failedMediaTitleIds: StateFlow<Set<Long>> = _failedMediaTitleIds.asStateFlow()
+
+    private val activeScrapeJobs = ConcurrentHashMap<Long, Job>()
 
     val isRefreshing: StateFlow<Boolean> = repository.updatingTitles
     val expandSources: StateFlow<Boolean> = repository.expandSources
@@ -515,6 +520,7 @@ class TitlesViewModel(
 
     fun loadDynamicMediaUrls(titleId: Long, fromZero: Boolean = false) {
         if (fromZero) {
+            activeScrapeJobs.remove(titleId)?.cancel()
             _dynamicMediaUrls.update { it - titleId }
             _failedMediaTitleIds.update { it - titleId }
         }
@@ -551,11 +557,22 @@ class TitlesViewModel(
             _titleCardStates.value.find { it.id == title.id }?.sources?.mapNotNull { it.source?.id } ?: emptyList()
         }.groupingBy { it }.eachCount()
 
+        if (validOriginals.isNotEmpty() || messagesNeedingScrape.isEmpty()) {
+            _dynamicMediaUrls.update { currentMap ->
+                if (!currentMap.containsKey(titleId)) {
+                    currentMap + (titleId to validOriginals)
+                } else {
+                    currentMap
+                }
+            }
+        }
+
         if (messagesNeedingScrape.isEmpty()) {
             viewModelScope.launch {
                 val deduped = try {
                     repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     validOriginals
                 }
                 _dynamicMediaUrls.update { it + (titleId to deduped) }
@@ -564,23 +581,30 @@ class TitlesViewModel(
             return
         }
 
-        viewModelScope.launch {
+        if (activeScrapeJobs[titleId]?.isActive == true) {
+            return
+        }
+
+        val job = viewModelScope.launch {
             try {
                 val scraped = repository.fetchAndCacheMediaForMessages(messagesNeedingScrape)
                 val combined = MediaUrlExtractor.deduplicateMediaWithSource(validOriginals + scraped)
                 val dedupedCombined = try {
                     repository.deduplicateMediaWithDHash(combined, sourceOccurrenceMap)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     combined
                 }
                 _dynamicMediaUrls.update { currentMap ->
                     currentMap + (titleId to dedupedCombined)
                 }
                 _failedMediaTitleIds.update { it - titleId }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 val dedupedFallback = try {
                     repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
-                } catch (_: Exception) {
+                } catch (e2: Exception) {
+                    if (e2 is CancellationException) throw e2
                     validOriginals
                 }
                 _dynamicMediaUrls.update { currentMap ->
@@ -591,8 +615,11 @@ class TitlesViewModel(
                     }
                 }
                 _failedMediaTitleIds.update { it + titleId }
+            } finally {
+                activeScrapeJobs.remove(titleId, coroutineContext[Job])
             }
         }
+        activeScrapeJobs[titleId] = job
     }
 
     fun clearErr() {

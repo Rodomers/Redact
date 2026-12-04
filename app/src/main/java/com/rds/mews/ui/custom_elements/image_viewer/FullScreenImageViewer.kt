@@ -99,6 +99,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.roundToIntRect
+import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -929,7 +930,9 @@ fun FullScreenImageViewer(
                                 }
 
                                 Box(
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .zIndex(if (isActivePage) 1f else 0f)
                                 ) {
                                     if (isPageVideo) {
                                         val isBoundVideoPage = videoPlayerState.activeTitleId == activeTitleId &&

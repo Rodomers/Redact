@@ -83,6 +83,7 @@ sealed interface SummarizationResult {
 
 data class SettingsUiState(
     val themes: List<ThemeEntity>,
+    val useThemesPriority: Boolean,
     val autoUpdateScreenOpened: Boolean,
     val bannedNewsScreenOpened: Boolean,
     val geminiKeyScreenOpened: Boolean,
@@ -130,6 +131,7 @@ data class SettingsUiState(
 
 data class SettingsUiFunctions(
     val setThemePlace: (String, Int) -> Unit,
+    val setUseThemesPriority: (Boolean) -> Unit,
     val setAutoupdateScreen: (Boolean) -> Unit,
     val setBannedNewsScreen: (Boolean) -> Unit,
     val setGeminiScreenOpened: (Boolean) -> Unit,

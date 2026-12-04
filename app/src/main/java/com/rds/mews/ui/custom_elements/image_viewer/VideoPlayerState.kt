@@ -73,7 +73,7 @@ fun formatMediaDuration(durationMs: Long): String {
 
 @OptIn(UnstableApi::class)
 object VideoCacheManager {
-    private const val MAX_CACHE_BYTES = 200L * 1024L * 1024L
+    private const val MAX_CACHE_BYTES = 150L * 1024L * 1024L
 
     @Volatile
     private var simpleCache: SimpleCache? = null

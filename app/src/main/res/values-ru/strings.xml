@@ -63,6 +63,7 @@
     <string name="settings_titles_auto_update">Автообновление ленты</string>
     <string name="settings_banned_news">Заблокированные темы</string>
     <string name="settings_themes">Приоритет тем</string>
+    <string name="settings_use_themes_priority">Использовать приоритет</string>
     <string name="settings_unban_new_button">Разблокировать тему</string>
     <string name="settings_titles_alarm_update">Включить автообновление</string>
     <string name="settings_titles_update_time">Время обновления</string>
@@ -162,9 +163,9 @@
     <string name="titles_card_continued">Продолжение сюжета</string>
     <string name="titles_card_release">Отпустите для перехода</string>
     <plurals name="titles_card_sources">
-        <item quantity="one">%d источник</item>
-        <item quantity="few">%d источника</item>
-        <item quantity="many">%d источников</item>
+        <item quantity="one">%d сообщение</item>
+        <item quantity="few">%d сообщения</item>
+        <item quantity="many">%d сообщений</item>
     </plurals>
 
     <string name="update">Обновить</string>

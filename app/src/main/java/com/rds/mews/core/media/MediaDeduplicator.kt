@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.milliseconds
 
 object MediaDeduplicator {
 
@@ -103,8 +105,10 @@ object MediaDeduplicator {
         result.map { it.item }
     }
 
-    private suspend fun loadBitmapForHash(context: Context, url: String): Bitmap? {
-        return try {
+    private suspend fun loadBitmapForHash(context: Context, url: String): Bitmap? = withTimeoutOrNull(
+        3000L.milliseconds
+    ) {
+        try {
             val request = ImageRequest.Builder(context)
                 .data(url)
                 .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
