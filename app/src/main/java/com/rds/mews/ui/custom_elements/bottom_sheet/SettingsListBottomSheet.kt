@@ -22,13 +22,15 @@ fun SettingsListBottomSheet(
     items: List<@Composable () -> Unit>,
     onDismissRequest: () -> Unit,
     sheetState: SheetState,
-    scope: CoroutineScope
+    scope: CoroutineScope,
+    dismissRequested: Boolean = false
 ) {
     BaseFloatingBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
         scope = scope,
         stickyHeaderText = title,
+        dismissRequested = dismissRequested,
         maxHeight = 600.dp,
         content = { _ -> items },
         footer = { closeSheet ->

@@ -125,6 +125,21 @@ enum class AutoUpdateFrequency(val stringId: Int, val num: Int) {
 }
 
 @Serializable
+enum class CacheSizeOption(val mb: Int) {
+    MB_25(25),
+    MB_50(50),
+    MB_100(100),
+    MB_150(150),
+    MB_200(200),
+    MB_300(300),
+    MB_400(400),
+    MB_500(500);
+
+    val bytes: Long
+        get() = mb.toLong() * 1024L * 1024L
+}
+
+@Serializable
 enum class GeminiModelOption(val displayedName: String, val apiModelName: String) {
     FLASH_3_PREVIEW("3.0 Flash Preview", "gemini-3-flash-preview"),
     FLASH_LITE_3_1_PREVIEW("3.1 Flash Lite Preview", "gemini-3.1-flash-lite-preview"),

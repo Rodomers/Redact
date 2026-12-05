@@ -45,6 +45,11 @@
     <string name="settings_chapter_titles">Заголовки</string>
     <string name="settings_chapter_llm">Нейросеть</string>
     <string name="settings_chapter_additional">Дополнительные</string>
+    <string name="settings_chapter_data_storage">Данные и память</string>
+    <string name="settings_image_cache_size">Кэш фото</string>
+    <string name="settings_video_cache_size">Кэш видео</string>
+    <string name="settings_video_thumb_cache_size">Кэш превью видео</string>
+    <string name="cache_size_mb">%d МБ</string>
     <string name="settings_chapter_sources">Источники</string>
     <string name="settings_system_theme">Системная</string>
     <string name="settings_light_theme">Светлая</string>
@@ -54,6 +59,7 @@
     <string name="settings_color_scheme">Тема оформления</string>
     <string name="settings_app_themes">Цветовая схема</string>
     <string name="settings_compact_tab">Компактная навигация</string>
+    <string name="settings_left_handed_mode">Режим левши</string>
     <string name="settings_endure_time">Компактное время</string>
     <string name="settings_show_snippets">Предпросмотр новостей</string>
     <string name="settings_do_not_block_sources">Не отключать источники</string>

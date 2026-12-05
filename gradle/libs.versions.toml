@@ -37,6 +37,8 @@ uiText = "1.12.1"
 animationVersion = "1.12.1"
 androidxUi = "1.12.1"
 media3Exoplayer = "1.11.1"
+material3Adaptive = "1.3.0"
+window = "1.5.1"
 
 [libraries]
 androidx-compose-material-icons-extended = { module = "androidx.compose.material:material-icons-extended" }
@@ -89,6 +91,8 @@ androidx-compose-ui-text = { group = "androidx.compose.ui", name = "ui-text", ve
 androidx-animation = { group = "androidx.compose.animation", name = "animation", version.ref = "animationVersion" }
 androidx-compose-ui-ui = { group = "androidx.compose.ui", name = "ui", version.ref = "androidxUi" }
 media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3Exoplayer" }
+androidx-compose-material3-adaptive = { group = "androidx.compose.material3.adaptive", name = "adaptive", version.ref = "material3Adaptive" }
+androidx-window = { group = "androidx.window", name = "window", version.ref = "window" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

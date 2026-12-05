@@ -7,12 +7,27 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import com.rds.mews.core.media.MediaCacheManager
+import com.rds.mews.localcore.CacheSizeOption
 import com.rds.mews.repositories.MewsRepository
 
-class MewsImageLoaderFactory(private val context: Context) : ImageLoaderFactory {
+class MewsImageLoaderFactory(
+    private val context: Context,
+    private val maxDiskCacheBytes: Long? = null
+) : ImageLoaderFactory {
+
+    companion object {
+        @Volatile
+        var appliedDiskCacheBytes: Long = -1L
+            private set
+    }
+
     override fun newImageLoader(): ImageLoader {
         MediaCacheManager.performStartupCleanup(context)
-        val enableProxy = MewsRepository.proxyEnabled.value
+        val enableProxy = if (MewsRepository.isInitialized) MewsRepository.proxyEnabled.value else false
+        val diskCacheLimitBytes = maxDiskCacheBytes
+            ?: if (MewsRepository.isInitialized) MewsRepository.imageCacheSize.value.bytes else CacheSizeOption.MB_100.bytes
+        appliedDiskCacheBytes = diskCacheLimitBytes
+
         val httpClient = SharedHttpClient.createInstance(
             serverIp = MewsRepository.HUB_ADDRESS,
             rssHubKey = MewsRepository.SERVER_KEY,
@@ -44,7 +59,7 @@ class MewsImageLoaderFactory(private val context: Context) : ImageLoaderFactory 
             .diskCache {
                 DiskCache.Builder()
                     .directory(context.cacheDir.resolve("mews_image_cache"))
-                    .maxSizeBytes(1024 * 1024 * 75)
+                    .maxSizeBytes(diskCacheLimitBytes)
                     .build()
             }
             .diskCachePolicy(CachePolicy.ENABLED)

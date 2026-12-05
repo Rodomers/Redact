@@ -3,7 +3,8 @@ package com.rds.mews.ui.grids
 import android.annotation.SuppressLint
 import android.content.Context
 import android.widget.Toast
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,19 +12,20 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -59,25 +61,22 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource.Companion.UserInput
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.ClipboardManager
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.rds.mews.MainActivity
 import com.rds.mews.R
 import com.rds.mews.core.text.TextSanitizer
 import com.rds.mews.localcore.MediaWithSource
-import com.rds.mews.localcore.SourceMessages
 import com.rds.mews.localcore.SummarizationResult
 import com.rds.mews.localcore.TimeDate
 import com.rds.mews.localcore.Title
@@ -85,8 +84,12 @@ import com.rds.mews.localcore.TitleCardStates
 import com.rds.mews.localcore.TitleSorting
 import com.rds.mews.localcore.TitlesGroupState
 import com.rds.mews.localcore.UpdatingState
+import com.rds.mews.localcore.copyTextToClipboard
+import com.rds.mews.localcore.findActivityOrNull
 import com.rds.mews.localcore.mapResultToUiResources
+import com.rds.mews.localcore.requestNotificationPermission
 import com.rds.mews.settings_manager.SummarizationErrorType
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
 import com.rds.mews.ui.custom_elements.CustomBottomFootnote
 import com.rds.mews.ui.custom_elements.CustomPullToRefreshIndicator
 import com.rds.mews.ui.custom_elements.ExpandableContainer
@@ -98,36 +101,48 @@ import com.rds.mews.ui.custom_elements.image_viewer.RootViewOverlay
 import com.rds.mews.ui.custom_elements.image_viewer.SharedVideoPlayerController
 import com.rds.mews.ui.custom_elements.titles_card.BlitzCardSourceExpansionOverlay
 import com.rds.mews.ui.custom_elements.titles_card.BlitzCarouselRow
+import com.rds.mews.ui.custom_elements.titles_card.SideTitleDetailPane
 import com.rds.mews.ui.custom_elements.titles_card.TitlesCard
 import com.rds.mews.ui.theme.Shapes
+import com.rds.mews.viewmodels.TitlesUiEffect
 import com.rds.mews.viewmodels.TitlesViewModel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Locale.getDefault
-import kotlin.collections.component1
-import kotlin.collections.component2
-import kotlin.collections.iterator
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
-
-private data class ExpandedBlitzData(
-    val title: Title,
-    val bounds: Rect?,
-    val dateString: String,
-    val sources: List<SourceMessages>? = null
-)
 
 @Composable
 fun TitlesScreen(
     viewModel: TitlesViewModel,
     lazyGridState: LazyGridState,
-    mainActivity: MainActivity,
     modifier: Modifier,
     scope: CoroutineScope,
     bottomSpacer: Dp,
+    isTitlesTabActive: Boolean = true,
     onOverscrollDetected: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+
+    LaunchedEffect(viewModel, context) {
+        viewModel.uiEffects.collect { effect ->
+            when (effect) {
+                TitlesUiEffect.RequestNotificationPermission -> {
+                    context.findActivityOrNull()?.let { activity ->
+                        requestNotificationPermission(activity)
+                    }
+                }
+                is TitlesUiEffect.CopyToClipboard -> {
+                    copyTextToClipboard(context, effect.text)
+                }
+            }
+        }
+    }
+
     val groupedItems by viewModel.groupedTitles.collectAsStateWithLifecycle()
     val groupStates by viewModel.groupStates.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
@@ -137,6 +152,7 @@ fun TitlesScreen(
     val err by viewModel.errState.collectAsStateWithLifecycle()
     val showEmptyMess by viewModel.showEmptyMess.collectAsStateWithLifecycle()
     val titlesCardStates by viewModel.titleCardStates.collectAsStateWithLifecycle()
+    val expandedBlitzId by viewModel.expandedBlitzId.collectAsStateWithLifecycle()
     val innerTime by viewModel.innerTimestamps.collectAsStateWithLifecycle()
     val showSnippets by viewModel.showSnippets.collectAsStateWithLifecycle()
     val lastTitlesUpdate by viewModel.lastUpdated.collectAsStateWithLifecycle()
@@ -147,12 +163,12 @@ fun TitlesScreen(
     val blitzCarouselPositions by viewModel.blitzCarouselPositions.collectAsStateWithLifecycle()
     val mediaPages by viewModel.mediaPages.collectAsStateWithLifecycle()
     val fullscreenMediaState by viewModel.fullscreenMediaState.collectAsStateWithLifecycle()
+    val sidePaneOpenAnimated by viewModel.sidePaneOpenAnimated.collectAsStateWithLifecycle()
     val mediaItemBoundsMap by viewModel.mediaItemBounds.collectAsStateWithLifecycle()
     val mediaContainerBoundsMap by viewModel.mediaContainerBounds.collectAsStateWithLifecycle()
 
     TitlesGrid(
         lazyGridState = lazyGridState,
-        mainActivity = mainActivity,
         groupedItems = groupedItems,
         groupStates = groupStates,
         modifier = modifier,
@@ -164,9 +180,16 @@ fun TitlesScreen(
         toggleEmptyMess = viewModel::toggleEmptyMess,
         errState = err,
         titlesCardStates = titlesCardStates,
+        expandedBlitzId = expandedBlitzId,
         blitzCarouselPositions = blitzCarouselPositions,
         mediaPages = mediaPages,
         fullscreenMediaState = fullscreenMediaState,
+        sidePaneOpenAnimated = sidePaneOpenAnimated,
+        onMarkSidePaneOpenAnimated = viewModel::markSidePaneOpenAnimated,
+        onResetSidePaneOpenAnimated = viewModel::resetSidePaneOpenAnimated,
+        savedScrollIndex = viewModel.savedScrollIndex,
+        savedScrollOffset = viewModel.savedScrollOffset,
+        isTitlesTabActive = isTitlesTabActive,
         mediaItemBoundsMap = mediaItemBoundsMap,
         mediaContainerBoundsMap = mediaContainerBoundsMap,
         videoPlayerController = viewModel.videoPlayerController,
@@ -176,6 +199,8 @@ fun TitlesScreen(
         onClearErr = viewModel::clearErr,
         onErrAction = viewModel::handleErrorAction,
         onToggleExpanded = viewModel::toggleTitleExpanded,
+        onSelectExpanded = viewModel::selectTitleExpanded,
+        onSetExpandedBlitzId = viewModel::setExpandedBlitzId,
         lastTitlesUpdate = lastTitlesUpdate,
         scope = scope,
         innerTime = innerTime,
@@ -212,14 +237,10 @@ fun TitlesScreen(
 }
 
 @SuppressLint("LocalContextGetResourceValueCall")
-@OptIn(
-    ExperimentalMaterial3Api::class,
-    ExperimentalLayoutApi::class
-)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TitlesGrid(
     lazyGridState: LazyGridState,
-    mainActivity: MainActivity,
     groupedItems: Map<TimeDate, List<Title>>,
     groupStates: List<TitlesGroupState>,
     modifier: Modifier,
@@ -231,9 +252,16 @@ fun TitlesGrid(
     toggleEmptyMess: (Boolean) -> Unit,
     errState: SummarizationResult.Failure?,
     titlesCardStates: Set<TitleCardStates>,
+    expandedBlitzId: Long?,
     blitzCarouselPositions: Map<String, Pair<Int, Int>>,
     mediaPages: Map<Long, Int>,
     fullscreenMediaState: TitlesViewModel.FullscreenMediaState?,
+    sidePaneOpenAnimated: Boolean,
+    onMarkSidePaneOpenAnimated: () -> Unit,
+    onResetSidePaneOpenAnimated: () -> Unit,
+    savedScrollIndex: Int,
+    savedScrollOffset: Int,
+    isTitlesTabActive: Boolean,
     mediaItemBoundsMap: Map<Pair<Long, Int>, Rect>,
     mediaContainerBoundsMap: Map<Long, Rect>,
     videoPlayerController: SharedVideoPlayerController,
@@ -241,8 +269,10 @@ fun TitlesGrid(
     onRefresh: () -> Unit,
     onIndicatorClick: () -> Unit,
     onClearErr: () -> Unit,
-    onErrAction: (ClipboardManager, MainActivity) -> Unit,
-    onToggleExpanded: (Long) -> Unit,
+    onErrAction: () -> Unit,
+    onToggleExpanded: (Long?) -> Unit,
+    onSelectExpanded: (Long) -> Unit,
+    onSetExpandedBlitzId: (Long?, Boolean) -> Unit,
     lastTitlesUpdate: Long,
     scope: CoroutineScope,
     innerTime: Boolean,
@@ -278,18 +308,144 @@ fun TitlesGrid(
 ) {
     val verticalArrangement by remember { mutableStateOf(8.dp) }
 
-    val clipboardManager = LocalClipboardManager.current
+    val adaptiveInfo = LocalAdaptiveLayoutInfo.current
+    val density = LocalDensity.current
     val context = LocalContext.current
     val bottomSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val pullToRefreshState = rememberPullToRefreshState()
     val lastUpdatedDate = remember(groupedItems) { mutableStateOf(getDateFromUnix(lastTitlesUpdate)) }
+    val statesById = remember(titlesCardStates) {
+        titlesCardStates.associateBy { it.id }
+    }
     val expandedCardId = remember(titlesCardStates) {
         titlesCardStates.firstOrNull { it.expanded }?.id ?: -1L
     }
 
     var allowPullToRefresh by remember { mutableStateOf(false) }
     var lastOverscrollTime by remember { mutableLongStateOf(0L) }
-    var expandedBlitzData by remember { mutableStateOf<ExpandedBlitzData?>(null) }
+    var blitzOverlayBounds by remember { mutableStateOf<Rect?>(null) }
+    var feedScrollJob by remember { mutableStateOf<Job?>(null) }
+    var hasRestoredSavedScroll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(groupedItems.isNotEmpty()) {
+        if (groupedItems.isNotEmpty() && !hasRestoredSavedScroll) {
+            hasRestoredSavedScroll = true
+            if (savedScrollIndex > 0 &&
+                lazyGridState.firstVisibleItemIndex == 0 &&
+                lazyGridState.firstVisibleItemScrollOffset == 0
+            ) {
+                lazyGridState.scrollToItem(savedScrollIndex, savedScrollOffset)
+            }
+        }
+    }
+
+    val regularOrderedTitles = remember(groupedItems) {
+        groupedItems.values.flatMap { items ->
+            items.filter { !it.isBlitz }
+        }
+    }
+
+    val activeSideTitleId = expandedCardId.takeIf { it != -1L }
+    val activeSideTitle = remember(regularOrderedTitles, activeSideTitleId) {
+        if (activeSideTitleId == null) null else regularOrderedTitles.find { it.id == activeSideTitleId }
+    }
+    val activeSideIndex = remember(regularOrderedTitles, activeSideTitleId) {
+        if (activeSideTitleId == null) -1 else regularOrderedTitles.indexOfFirst { it.id == activeSideTitleId }
+    }
+
+    LaunchedEffect(adaptiveInfo.isWideScreen, activeSideTitleId, regularOrderedTitles) {
+        if (adaptiveInfo.isWideScreen && activeSideTitleId != null) {
+            loadDynamicMediaUrls(activeSideTitleId)
+            regularOrderedTitles.getOrNull(activeSideIndex - 1)?.let { loadDynamicMediaUrls(it.id) }
+            regularOrderedTitles.getOrNull(activeSideIndex + 1)?.let { loadDynamicMediaUrls(it.id) }
+        }
+    }
+
+    LaunchedEffect(adaptiveInfo.isCompact, isTitlesTabActive, expandedCardId, expandedBlitzId) {
+        if (adaptiveInfo.isCompact && !isTitlesTabActive) {
+            if (expandedCardId != -1L) {
+                onToggleExpanded(null)
+            }
+            if (expandedBlitzId != null) {
+                blitzOverlayBounds = null
+                onSetExpandedBlitzId(null, false)
+            }
+        }
+    }
+
+    LaunchedEffect(isTitlesTabActive, fullscreenMediaState) {
+        if (!isTitlesTabActive && fullscreenMediaState != null) {
+            videoPlayerController.clearPage()
+            onCloseFullscreenMedia()
+        }
+    }
+
+    val scrollFeedToTitle: (Long) -> Unit = { targetId ->
+        var globIndex = if (showEmptyMess) 1 else 0
+        var targetIndex = -1
+        var targetGroup: TimeDate? = null
+
+        for ((group, items) in groupedItems) {
+            globIndex++
+            val regularItems = items.filter { !it.isBlitz }
+            val blitzItems = items.filter { it.isBlitz }
+            val regIndex = regularItems.indexOfFirst { it.id == targetId }
+            if (regIndex != -1) {
+                targetIndex = globIndex + regIndex
+                targetGroup = group
+                break
+            }
+            globIndex += regularItems.size
+            if (blitzItems.isNotEmpty()) {
+                globIndex++
+            }
+        }
+
+        val wasGroupCollapsed = targetGroup != null && groupStates.any { it.group == targetGroup && !it.expanded }
+        if (wasGroupCollapsed) {
+            changeGroupState(targetGroup)
+        }
+        if (targetIndex != -1) {
+            feedScrollJob?.cancel()
+            feedScrollJob = scope.launch {
+                if (wasGroupCollapsed) {
+                    delay(150.milliseconds)
+                }
+                val layoutInfo = lazyGridState.layoutInfo
+                val itemInfo = layoutInfo.visibleItemsInfo.find { it.index == targetIndex }
+                val topClearancePx = with(density) { 64.dp.toPx() }
+                val bottomClearancePx = with(density) { (bottomSpacer + 16.dp).coerceAtLeast(96.dp).toPx() }
+                val viewportHeight = layoutInfo.viewportSize.height.toFloat().coerceAtLeast(1f)
+                val comfortTop = topClearancePx
+                val comfortBottom = minOf(
+                    layoutInfo.viewportEndOffset - bottomClearancePx,
+                    viewportHeight * 0.70f
+                ).coerceAtLeast(comfortTop + 80f)
+
+                val isComfortablyVisible = itemInfo != null &&
+                    itemInfo.offset.y >= comfortTop &&
+                    (itemInfo.offset.y + itemInfo.size.height) <= comfortBottom
+
+                if (!isComfortablyVisible) {
+                    val desiredTopOffset = (viewportHeight * 0.26f).roundToInt()
+                        .coerceAtLeast(with(density) { 72.dp.toPx() }.roundToInt())
+                    val currentFirst = lazyGridState.firstVisibleItemIndex
+                    if (abs(targetIndex - currentFirst) > 12) {
+                        val preTargetIndex = if (targetIndex > currentFirst) {
+                            (targetIndex - 6).coerceAtLeast(0)
+                        } else {
+                            targetIndex + 6
+                        }
+                        lazyGridState.scrollToItem(preTargetIndex)
+                    }
+                    lazyGridState.animateScrollToItem(
+                        index = targetIndex,
+                        scrollOffset = -desiredTopOffset
+                    )
+                }
+            }
+        }
+    }
 
     val connection = remember(onOverscrollDetected) {
         object : NestedScrollConnection {
@@ -299,7 +455,7 @@ fun TitlesGrid(
                 source: NestedScrollSource
             ): Offset {
                 if (source == UserInput) {
-                    if (kotlin.math.abs(available.y) > 0.5f) {
+                    if (abs(available.y) > 0.5f) {
                         val currentTime = System.currentTimeMillis()
                         if (currentTime - lastOverscrollTime > 1500L) {
                             lastOverscrollTime = currentTime
@@ -320,8 +476,13 @@ fun TitlesGrid(
         if (!lastTitlesUpdateExists() && groupedItems.isEmpty()) showGreeting(context)
     }
 
+    var previousGroupKeys by remember { mutableStateOf<Set<TimeDate>?>(null) }
+
     LaunchedEffect(groupedItems.keys) {
-        if (expandedCardId != -1L && groupedItems.isNotEmpty()) {
+        val currentKeys = groupedItems.keys
+        val shouldScrollForUpdatedGroups = previousGroupKeys != null && previousGroupKeys != currentKeys
+        previousGroupKeys = currentKeys
+        if (shouldScrollForUpdatedGroups && expandedCardId != -1L && groupedItems.isNotEmpty()) {
             var globIndex = 0
             var item = -1
             var foundGroup: TimeDate? = null
@@ -353,9 +514,14 @@ fun TitlesGrid(
         } else toggleEmptyMess(false)
     }
 
-    LaunchedEffect(errState) {
-        if (errState != null) if (!bottomSheetState.isVisible) bottomSheetState.show()
-        else if (bottomSheetState.isVisible) bottomSheetState.hide()
+    LaunchedEffect(errState, isRefreshing, adaptiveInfo.isCompact) {
+        if (adaptiveInfo.isCompact) {
+            if (errState != null && !isRefreshing) {
+                if (!bottomSheetState.isVisible) bottomSheetState.show()
+            } else if (bottomSheetState.isVisible) {
+                bottomSheetState.hide()
+            }
+        }
     }
 
     if (errState != null && !isRefreshing) {
@@ -368,36 +534,31 @@ fun TitlesGrid(
             confBtnText = stringResource(resources[2]),
             cancelBtnText = stringResource(R.string.cancel),
             onDismissRequest = onClearErr,
-            onConfirm = {
-                scope.launch {
-                    onErrAction(clipboardManager, mainActivity)
-                    if (bottomSheetState.isVisible) bottomSheetState.hide()
-                }.invokeOnCompletion { if (!bottomSheetState.isVisible) onClearErr() }
-            },
+            onConfirm = onErrAction,
             scope = scope,
             sheetState = bottomSheetState
         )
     }
 
-    PullToRefreshBox(
-        modifier = modifier.fillMaxSize(),
-        isRefreshing = isRefreshing,
-        onRefresh = onRefresh,
-        state = pullToRefreshState,
-        indicator = {
-            CustomPullToRefreshIndicator(
-                state = pullToRefreshState,
-                modifier = Modifier.align(Alignment.TopCenter),
-                isRefreshing = isRefreshing,
-                statusText = context.getString(updatingState.stringId),
-                progress = updatingProgress,
-                isCollapsed = indicatorCollapsed,
-                onCollapseChange = { onIndicatorClick() },
-                onCancellation = { stopTitlesUpdate(context) }
-            )
-        }
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
+    val feedContent: @Composable (Modifier, Dp) -> Unit = { feedModifier, feedHorizontalPadding ->
+        PullToRefreshBox(
+            modifier = feedModifier,
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
+            state = pullToRefreshState,
+            indicator = {
+                CustomPullToRefreshIndicator(
+                    state = pullToRefreshState,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    isRefreshing = isRefreshing,
+                    statusText = context.getString(updatingState.stringId),
+                    progress = updatingProgress,
+                    isCollapsed = indicatorCollapsed,
+                    onCollapseChange = { onIndicatorClick() },
+                    onCancellation = { stopTitlesUpdate(context) }
+                )
+            }
+        ) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(1),
                 modifier = Modifier
@@ -411,8 +572,8 @@ fun TitlesGrid(
                         }
                     }
                     .fillMaxSize()
-                    .padding(horizontal = 10.dp),
-                contentPadding = WindowInsets.statusBarsIgnoringVisibility.asPaddingValues(),
+                    .padding(horizontal = feedHorizontalPadding),
+                contentPadding = PaddingValues(top = 56.dp),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 state = lazyGridState
             ) {
@@ -481,7 +642,7 @@ fun TitlesGrid(
 
                         val itemGlobalIndex = currentGroupStartIndex + index
 
-                        val statesItem = titlesCardStates.find { it.id == item.id }
+                        val statesItem = statesById[item.id]
                         val isExpanded = statesItem?.expanded ?: false
                         val pagerState = rememberPagerState(
                             initialPage = statesItem?.currentPage ?: 0,
@@ -529,7 +690,11 @@ fun TitlesGrid(
                                         isExpanded = isExpanded,
                                         pagerState = pagerState,
                                         onToggleExpanded = {
-                                            onToggleExpanded(item.id)
+                                            if (adaptiveInfo.isWideScreen) {
+                                                onSelectExpanded(item.id)
+                                            } else {
+                                                onToggleExpanded(item.id)
+                                            }
                                             markTitleAsRead(item.id, true)
                                         },
                                         rememberPage = { page -> rememberCardPage(item.id, page) },
@@ -564,7 +729,9 @@ fun TitlesGrid(
                                         },
                                         onMediaContainerBoundsChanged = { bounds ->
                                             onUpdateMediaContainerBounds(item.id, bounds)
-                                        }
+                                        },
+                                        renderPopupOverlay = adaptiveInfo.isCompact && isTitlesTabActive,
+                                        isSelectedInPane = adaptiveInfo.isWideScreen && activeSideTitleId == item.id
                                     )
 
                                     if (isPartiallyObscured) {
@@ -611,26 +778,16 @@ fun TitlesGrid(
 
                                 BlitzCarouselRow(
                                     items = blitzTitles,
-                                    dateStringProvider = { blitzItem ->
-                                        val evDate = getDateFromUnix(blitzItem.eventTime)
-                                        try {
-                                            if (evDate.number != null) context.getString(evDate.date, evDate.number)
-                                            else context.getString(evDate.date)
-                                        } catch (_: Exception) { "" }
-                                    },
-                                    expandedTitleId = expandedBlitzData?.title?.id,
+                                    expandedTitleId = expandedBlitzId,
                                     titlesCardStates = titlesCardStates,
                                     dynamicMediaUrls = dynamicMediaUrls,
                                     carouselState = carouselState,
                                     cardImagePages = mediaPages,
                                     fullscreenTitleId = fullscreenMediaState?.takeIf { !it.isClosing }?.titleId,
                                     fullscreenPage = fullscreenMediaState?.currentPage,
-                                    onToggleExpanded = { clickedTitle, bounds, dateStr ->
-                                        expandedBlitzData = ExpandedBlitzData(
-                                            title = clickedTitle,
-                                            bounds = bounds,
-                                            dateString = dateStr
-                                        )
+                                    onToggleExpanded = { clickedTitle, bounds ->
+                                        blitzOverlayBounds = bounds
+                                        onSetExpandedBlitzId(clickedTitle.id, !adaptiveInfo.isWideScreen)
                                     },
                                     onTogglePin = { id, isPinned -> markTitleAsPinned(id, isPinned) },
                                     onLoadMediaUrls = { id -> loadDynamicMediaUrls(id) },
@@ -643,7 +800,6 @@ fun TitlesGrid(
                                         onUpdateMediaContainerBounds(id, bounds)
                                     },
                                     markTitleAsRead = markTitleAsRead,
-                                    onBanTheme = onBanTheme,
                                     sanitizeCopiedText = copyPlainText
                                 )
                             }
@@ -670,63 +826,240 @@ fun TitlesGrid(
                     Spacer(modifier = Modifier.height(bottomSpacer))
                 }
             }
+        }
+    }
 
-            if (expandedBlitzData != null && expandedBlitzData!!.bounds != null) {
-                val title = expandedBlitzData!!.title
-                val titleId = title.id
-                val blitzTitle = groupedItems.values.flatten().find { it.id == titleId } ?: expandedBlitzData!!.title
-                val statesItem = titlesCardStates.find { it.id == titleId }
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize()
+    ) {
+        val feedPad = 10.dp
+        val outerDetailPad = 16.dp
+        val paneGap = 12.dp
+        val targetDetailTopDp = 16.dp
+        val targetDetailBottomDp = bottomSpacer + 8.dp
+        val hingeBounds = adaptiveInfo.verticalHingeBounds
 
-                val clipboardManager = LocalClipboardManager.current
-                val haptics = LocalHapticFeedback.current
+        val wideFeedLeftDp: Dp
+        val wideFeedWidthDp: Dp
+        val wideDetailLeftDp: Dp
+        val wideDetailWidthDp: Dp
 
-                val sourceLabel = stringResource(R.string.titles_card_source)
-                val appNameLabel = stringResource(R.string.app_name)
-                val copiedToastText = stringResource(R.string.titles_card_copied)
+        if (hingeBounds != null) {
+            val hingeLeftDp = with(density) { (hingeBounds.left - adaptiveInfo.containerWindowLeftPx).toDp() }
+            val hingeRightDp = with(density) { (hingeBounds.right - adaptiveInfo.containerWindowLeftPx).toDp() }
 
-                val copiedText = remember(title.summary, title.sources, copyPlainText, sourceLabel, appNameLabel) {
-                    val summary = if (copyPlainText) TextSanitizer.sanitize(title.summary, saveWhitespace = true) else title.summary
-                    val sourcesFormatted = title.sources
-                    "$summary\n\n$sourceLabel: $appNameLabel, $sourcesFormatted"
-                }
-                val onCopyAction: () -> Unit = {
-                    clipboardManager.setText(AnnotatedString(copiedText))
-                    Toast.makeText(context, copiedToastText, Toast.LENGTH_SHORT).show()
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                }
+            if (adaptiveInfo.leftHandedMode) {
+                wideDetailLeftDp = outerDetailPad
+                wideDetailWidthDp = (hingeLeftDp - outerDetailPad - 8.dp).coerceAtLeast(180.dp)
+                wideFeedLeftDp = (hingeRightDp + 8.dp).coerceAtMost(maxWidth - 180.dp)
+                wideFeedWidthDp = (maxWidth - wideFeedLeftDp - feedPad).coerceAtLeast(180.dp)
+            } else {
+                wideFeedLeftDp = feedPad
+                wideFeedWidthDp = (hingeLeftDp - feedPad - 8.dp).coerceAtLeast(180.dp)
+                wideDetailLeftDp = (hingeRightDp + 8.dp).coerceAtMost(maxWidth - 180.dp)
+                wideDetailWidthDp = (maxWidth - wideDetailLeftDp - outerDetailPad).coerceAtLeast(180.dp)
+            }
+        } else {
+            val usableWidth = (maxWidth - feedPad - outerDetailPad).coerceAtLeast(1.dp)
+            val computedFeedWidth = if (usableWidth >= 660.dp) {
+                (usableWidth * 0.42f).coerceIn(300.dp, 460.dp)
+            } else {
+                (usableWidth * 0.46f).coerceIn(220.dp, 360.dp)
+            }
+            val computedDetailWidth = (usableWidth - computedFeedWidth - paneGap).coerceAtLeast(220.dp)
 
-                val currentImg = mediaPages[titleId] ?: statesItem?.currentImage ?: 0
-                val overlayClickedImageIndex = fullscreenMediaState
-                    ?.takeIf { it.titleId == titleId && !it.isClosing }
-                    ?.currentPage
+            if (adaptiveInfo.leftHandedMode) {
+                wideFeedLeftDp = (maxWidth - feedPad - computedFeedWidth).coerceAtLeast(outerDetailPad)
+                wideFeedWidthDp = computedFeedWidth
+                wideDetailLeftDp = outerDetailPad
+                wideDetailWidthDp = (wideFeedLeftDp - paneGap - wideDetailLeftDp).coerceAtLeast(200.dp)
+            } else {
+                wideFeedLeftDp = feedPad
+                wideFeedWidthDp = computedFeedWidth
+                wideDetailLeftDp = feedPad + computedFeedWidth + paneGap
+                wideDetailWidthDp = computedDetailWidth
+            }
+        }
 
-                RootViewOverlay {
-                    BlitzCardSourceExpansionOverlay(
-                        title = blitzTitle,
-                        dateString = expandedBlitzData!!.dateString,
-                        sources = statesItem?.sources,
-                        collapsedBounds = expandedBlitzData!!.bounds!!,
-                        onDismissRequest = {
-                            expandedBlitzData = null
-                        },
-                        onLongClick = onCopyAction,
-                        onTogglePin = { isPinned -> markTitleAsPinned(titleId, isPinned) },
-                        dynamicMediaUrls = dynamicMediaUrls[titleId],
-                        currentImage = currentImg,
-                        clickedImageIndex = overlayClickedImageIndex,
-                        onImageChanged = { setCurrentTitleImage(titleId, it) },
-                        onImageClicked = { page -> onOpenFullscreenMedia(titleId, page) },
-                        onMediaItemBoundsChanged = { pageIndex, bounds ->
-                            onUpdateMediaItemBounds(titleId, pageIndex, bounds)
-                        },
-                        onMediaContainerBoundsChanged = { bounds ->
-                            onUpdateMediaContainerBounds(titleId, bounds)
-                        },
-                        onBanTheme = onBanTheme
-                    )
-                }
+        val targetFeedLeftDp = if (adaptiveInfo.isWideScreen) wideFeedLeftDp else 0.dp
+        val targetFeedWidthDp = if (adaptiveInfo.isWideScreen) wideFeedWidthDp else maxWidth
+        val targetFeedHorizontalPadding = if (adaptiveInfo.isWideScreen) 0.dp else 10.dp
+
+        val foldLayoutSpring = remember {
+            spring<Dp>(
+                dampingRatio = 0.88f,
+                stiffness = 340f
+            )
+        }
+        val animatedFeedLeftDp = animateDpAsState(
+            targetValue = targetFeedLeftDp,
+            animationSpec = foldLayoutSpring,
+            label = "feedLeftDp"
+        )
+        val animatedFeedWidthDp by animateDpAsState(
+            targetValue = targetFeedWidthDp,
+            animationSpec = foldLayoutSpring,
+            label = "feedWidthDp"
+        )
+        val animatedFeedHorizontalPadding by animateDpAsState(
+            targetValue = targetFeedHorizontalPadding,
+            animationSpec = foldLayoutSpring,
+            label = "feedHorizontalPadding"
+        )
+        val animatedDetailLeftDp by animateDpAsState(
+            targetValue = wideDetailLeftDp,
+            animationSpec = foldLayoutSpring,
+            label = "detailLeftDp"
+        )
+        val animatedDetailWidthDp by animateDpAsState(
+            targetValue = wideDetailWidthDp,
+            animationSpec = foldLayoutSpring,
+            label = "detailWidthDp"
+        )
+        val animatedDetailTopDp by animateDpAsState(
+            targetValue = targetDetailTopDp,
+            animationSpec = foldLayoutSpring,
+            label = "detailTopDp"
+        )
+        val animatedDetailBottomDp by animateDpAsState(
+            targetValue = targetDetailBottomDp,
+            animationSpec = foldLayoutSpring,
+            label = "detailBottomDp"
+        )
+
+        val detailPaneBounds = if (adaptiveInfo.isWideScreen) {
+            val detailTopPx = with(density) { animatedDetailTopDp.toPx() }
+            val detailBottomPx = with(density) { (maxHeight - animatedDetailBottomDp).coerceAtLeast(animatedDetailTopDp + 160.dp).toPx() }
+            val detailLeftPx = with(density) { animatedDetailLeftDp.toPx() }
+            val detailRightPx = with(density) { (animatedDetailLeftDp + animatedDetailWidthDp).toPx() }
+            Rect(
+                left = detailLeftPx,
+                top = detailTopPx,
+                right = detailRightPx,
+                bottom = detailBottomPx
+            )
+        } else {
+            null
+        }
+
+        val feedModifier = Modifier
+            .offset { IntOffset(animatedFeedLeftDp.value.roundToPx(), 0) }
+            .width(animatedFeedWidthDp)
+            .fillMaxHeight()
+
+        feedContent(feedModifier, animatedFeedHorizontalPadding)
+
+        if (detailPaneBounds != null) {
+            val orderedTitleIds = remember(regularOrderedTitles) {
+                regularOrderedTitles.map { it.id }
+            }
+            SideTitleDetailPane(
+                activeTitle = activeSideTitle,
+                orderedTitleIds = orderedTitleIds,
+                paneBoundsInParent = detailPaneBounds,
+                leftHandedMode = adaptiveInfo.leftHandedMode,
+                titlesCardStates = titlesCardStates,
+                dynamicMediaUrls = dynamicMediaUrls,
+                mediaPages = mediaPages,
+                fullscreenTitleId = fullscreenMediaState?.takeIf { !it.isClosing }?.titleId,
+                fullscreenPage = fullscreenMediaState?.currentPage,
+                titleSorting = titleSorting,
+                innerTime = innerTime,
+                showSnippets = showSnippets,
+                sanitizeCopiedText = copyPlainText,
+                hasPrevious = activeSideIndex > 0,
+                hasNext = activeSideIndex in 0 until regularOrderedTitles.lastIndex,
+                hasAnimatedOpen = sidePaneOpenAnimated,
+                onOpenAnimated = onMarkSidePaneOpenAnimated,
+                onExitCompleted = onResetSidePaneOpenAnimated,
+                onNavigatePrevious = {
+                    val prev = regularOrderedTitles.getOrNull(activeSideIndex - 1)
+                    if (prev != null) {
+                        onSelectExpanded(prev.id)
+                        scrollFeedToTitle(prev.id)
+                    }
+                },
+                onNavigateNext = {
+                    val next = regularOrderedTitles.getOrNull(activeSideIndex + 1)
+                    if (next != null) {
+                        onSelectExpanded(next.id)
+                        scrollFeedToTitle(next.id)
+                    }
+                },
+                onBanTheme = onBanTheme,
+                changeSourceState = changeSourceState,
+                rememberCardPage = rememberCardPage,
+                onMarkAsUnread = { id ->
+                    markTitleAsRead(id, false)
+                },
+                onMarkAsPinned = markTitleAsPinned,
+                onSwitchStoryline = onSwitchStoryline,
+                onLoadMediaUrls = loadDynamicMediaUrls,
+                onImageChanged = setCurrentTitleImage,
+                onImageClicked = onOpenFullscreenMedia,
+                onMediaItemBoundsChanged = onUpdateMediaItemBounds,
+                onMediaContainerBoundsChanged = onUpdateMediaContainerBounds
+            )
+        }
+
+        val expandedBlitzTitle = remember(groupedItems, expandedBlitzId) {
+            if (expandedBlitzId == null) null
+            else groupedItems.values.asSequence().flatten().firstOrNull { it.id == expandedBlitzId }
+        }
+
+        if (expandedBlitzTitle != null && blitzOverlayBounds != null && isTitlesTabActive) {
+            val titleId = expandedBlitzTitle.id
+            val statesItem = statesById[titleId]
+
+            val haptics = LocalHapticFeedback.current
+            val sourceLabel = stringResource(R.string.titles_card_source)
+            val appNameLabel = stringResource(R.string.app_name)
+            val copiedToastText = stringResource(R.string.titles_card_copied)
+
+            val copiedText = remember(expandedBlitzTitle.summary, expandedBlitzTitle.sources, copyPlainText, sourceLabel, appNameLabel) {
+                val summary = if (copyPlainText) TextSanitizer.sanitize(expandedBlitzTitle.summary, saveWhitespace = true) else expandedBlitzTitle.summary
+                val sourcesFormatted = expandedBlitzTitle.sources
+                "$summary\n\n$sourceLabel: $appNameLabel, $sourcesFormatted"
+            }
+            val onCopyAction: () -> Unit = {
+                copyTextToClipboard(context, copiedText)
+                Toast.makeText(context, copiedToastText, Toast.LENGTH_SHORT).show()
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             }
 
+            val currentImg = mediaPages[titleId] ?: statesItem?.currentImage ?: 0
+            val overlayClickedImageIndex = fullscreenMediaState
+                ?.takeIf { it.titleId == titleId && !it.isClosing }
+                ?.currentPage
+
+            RootViewOverlay {
+                BlitzCardSourceExpansionOverlay(
+                    title = expandedBlitzTitle,
+                    sources = statesItem?.sources,
+                    collapsedBounds = blitzOverlayBounds!!,
+                    onDismissRequest = {
+                        blitzOverlayBounds = null
+                        onSetExpandedBlitzId(null, false)
+                    },
+                    onLongClick = onCopyAction,
+                    onTogglePin = { isPinned -> markTitleAsPinned(titleId, isPinned) },
+                    dynamicMediaUrls = dynamicMediaUrls[titleId],
+                    currentImage = currentImg,
+                    clickedImageIndex = overlayClickedImageIndex,
+                    onImageChanged = { setCurrentTitleImage(titleId, it) },
+                    onImageClicked = { page -> onOpenFullscreenMedia(titleId, page) },
+                    onMediaItemBoundsChanged = { pageIndex, bounds ->
+                        onUpdateMediaItemBounds(titleId, pageIndex, bounds)
+                    },
+                    onMediaContainerBoundsChanged = { bounds ->
+                        onUpdateMediaContainerBounds(titleId, bounds)
+                    },
+                    onBanTheme = onBanTheme
+                )
+            }
+        }
+
+        if (isTitlesTabActive) {
             fullscreenMediaState?.let { activeFullscreen ->
                 val activeTitleMedia = remember(dynamicMediaUrls, activeFullscreen.titleId) {
                     dynamicMediaUrls[activeFullscreen.titleId]

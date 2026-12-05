@@ -5,6 +5,7 @@ import android.content.Context
 import android.util.Log
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import coil.Coil
 import com.rds.mews.GeminiApiKeyProvider
 import com.rds.mews.MinifluxAddressProvider
 import com.rds.mews.MinifluxApiKeyProvider
@@ -12,7 +13,9 @@ import com.rds.mews.ProxyAddressProvider
 import com.rds.mews.R
 import com.rds.mews.RSSHubAddressProvider
 import com.rds.mews.RssHubApiKeyProvider
+import com.rds.mews.core.MewsImageLoaderFactory
 import com.rds.mews.core.NetworkMonitor
+import com.rds.mews.core.media.MediaCacheManager
 import com.rds.mews.core.media.MediaUrlExtractor
 import com.rds.mews.core.media.PerceptualHashUtils
 import com.rds.mews.core.parser.SourceResolver
@@ -20,6 +23,7 @@ import com.rds.mews.core.summarizer.NewsSummarizer
 import com.rds.mews.database.main.AppDatabase
 import com.rds.mews.core.summarizer.validateGeminiKey
 import com.rds.mews.core.text.TextCleaner
+import com.rds.mews.ui.custom_elements.image_viewer.VideoCacheManager
 import com.rds.mews.database.main.MessageDao
 import com.rds.mews.database.main.MessageEntity
 import com.rds.mews.database.main.SourceDao
@@ -87,6 +91,7 @@ object MewsRepository {
     lateinit var lastRssUpdate: StateFlow<Long>
     lateinit var proxyEnabled: StateFlow<Boolean>
     lateinit var compactTabBar: StateFlow<Boolean>
+    lateinit var leftHandedMode: StateFlow<Boolean>
     lateinit var saveOnCancel: StateFlow<Boolean>
     lateinit var filterTopics: StateFlow<Boolean>
     lateinit var innerTimestamps: StateFlow<Boolean>
@@ -104,6 +109,10 @@ object MewsRepository {
     lateinit var useThemesPriority: StateFlow<Boolean>
 
     lateinit var doNotBlockSources: StateFlow<Boolean>
+
+    lateinit var imageCacheSize: StateFlow<CacheSizeOption>
+    lateinit var videoCacheSize: StateFlow<CacheSizeOption>
+    lateinit var videoThumbCacheSize: StateFlow<CacheSizeOption>
 
     lateinit var modelBatchInfo: StateFlow<Set<ModelBatchConfig>>
 
@@ -266,11 +275,46 @@ object MewsRepository {
 
         doNotBlockSources = createSettingFlow({ it.doNotBlockSources }, false)
 
+        imageCacheSize = createSettingFlow({ it.imageCacheSize }, CacheSizeOption.MB_100)
+        videoCacheSize = createSettingFlow({ it.videoCacheSize }, CacheSizeOption.MB_150)
+        videoThumbCacheSize = createSettingFlow({ it.videoThumbCacheSize }, CacheSizeOption.MB_50)
+
+        settingsFlow
+            .map { it.imageCacheSize }
+            .distinctUntilChanged()
+            .onEach { option ->
+                if (MewsImageLoaderFactory.appliedDiskCacheBytes != option.bytes) {
+                    withContext(Dispatchers.IO) {
+                        Coil.setImageLoader(MewsImageLoaderFactory(appContext, option.bytes).newImageLoader())
+                    }
+                }
+            }
+            .launchIn(externalScope)
+
+        settingsFlow
+            .map { it.videoCacheSize }
+            .distinctUntilChanged()
+            .onEach { option ->
+                withContext(Dispatchers.IO) {
+                    VideoCacheManager.updateMaxCacheBytes(option.bytes)
+                }
+            }
+            .launchIn(externalScope)
+
+        settingsFlow
+            .map { it.videoThumbCacheSize }
+            .distinctUntilChanged()
+            .onEach { option ->
+                MediaCacheManager.updateMaxThumbCacheBytes(appContext, option.bytes)
+            }
+            .launchIn(externalScope)
+
         showDates = createSettingFlow({ it.showDates }, false)
         rssUpdateInterval = createSettingFlow({ it.rssUpdateInterval }, 30)
         lastRssUpdate = createSettingFlow({ it.lastRssUpdate }, 0L)
         proxyEnabled = createSettingFlow({ it.enableProxy }, false)
         compactTabBar = createSettingFlow({ it.compactTabBar }, false)
+        leftHandedMode = createSettingFlow({ it.leftHandedMode }, false)
         saveOnCancel = createSettingFlow({ it.saveOnCancel }, false)
         filterTopics = createSettingFlow({ it.filterTopics }, false)
         innerTimestamps = createSettingFlow({ it.innerTimestamps }, false)
@@ -426,6 +470,7 @@ object MewsRepository {
     val titlesPeriodList: List<TitlesPeriod> get() = TitlesPeriod.entries
     val titlesKeepingList: List<TitlesKeeping> get() = TitlesKeeping.entries
     val autoUpdateFrequencyList: List<AutoUpdateFrequency> get() = AutoUpdateFrequency.entries
+    val cacheSizeList: List<CacheSizeOption> get() = CacheSizeOption.entries
 
     val geminiModelsList: List<GeminiModelOption> get() = GeminiModelOption.entries
     val defaultModel: GeminiModelOption get() = GeminiModelOption.FLASH_LITE_LATEST
@@ -919,6 +964,9 @@ object MewsRepository {
     fun setEnableEventsNotification(newValue: Boolean) = updateSetting { it.copy(enableBurstNotification = newValue) }
 
     fun setDoNotBlockSources(newValue: Boolean) = updateSetting { it.copy(doNotBlockSources = newValue) }
+    fun setImageCacheSize(newValue: CacheSizeOption) = updateSetting { it.copy(imageCacheSize = newValue) }
+    fun setVideoCacheSize(newValue: CacheSizeOption) = updateSetting { it.copy(videoCacheSize = newValue) }
+    fun setVideoThumbCacheSize(newValue: CacheSizeOption) = updateSetting { it.copy(videoThumbCacheSize = newValue) }
 
     fun setRssUpdateInterval(context: Context, newValue: Int) {
         externalScope.launch {
@@ -953,6 +1001,7 @@ object MewsRepository {
     }
 
     fun setCompactTab(newValue: Boolean) = updateSetting { it.copy(compactTabBar = newValue) }
+    fun setLeftHandedMode(newValue: Boolean) = updateSetting { it.copy(leftHandedMode = newValue) }
     fun setSaveOnCancel(newValue: Boolean) = updateSetting { it.copy(saveOnCancel = newValue) }
     fun setFilterTopics(newValue: Boolean) = updateSetting { it.copy(filterTopics = newValue) }
     fun setInnerTimestamps(newValue: Boolean) = updateSetting { it.copy(innerTimestamps = newValue) }

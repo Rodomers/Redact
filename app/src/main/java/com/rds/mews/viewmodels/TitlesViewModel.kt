@@ -6,20 +6,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.graphics.Rect
 import androidx.collection.intListOf
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.ui.geometry.Rect as ComposeRect
-import androidx.compose.ui.platform.ClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import androidx.work.WorkInfo
-import androidx.work.WorkManager
-import com.rds.mews.MainActivity
 import com.rds.mews.R
 import com.rds.mews.core.media.MediaUrlExtractor
 import com.rds.mews.localcore.MediaWithSource
@@ -35,23 +28,24 @@ import com.rds.mews.localcore.UpdatingState
 import com.rds.mews.localcore.cancelTitlesUpdate
 import com.rds.mews.localcore.formatUpdateTime
 import com.rds.mews.localcore.getStringsFromDate
-import com.rds.mews.localcore.requestNotificationPermission
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.settings_manager.SummarizationErrorType
 import com.rds.mews.ui.custom_elements.image_viewer.SharedVideoPlayerController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
@@ -69,13 +63,6 @@ class TitlesViewModel(
     private val application: Application,
     private val repository: MewsRepository
 ): AndroidViewModel(application) {
-    data class ExpandedBlitzData(
-        val title: Title,
-        val bounds: Rect,
-        val dateString: String,
-        val sources: List<SourceMessages>? = null
-    )
-
     data class FullscreenMediaState(
         val titleId: Long,
         val initialPage: Int,
@@ -86,15 +73,14 @@ class TitlesViewModel(
 
     val videoPlayerController = SharedVideoPlayerController(application.applicationContext)
 
-    private val _scrollEvents = Channel<TitlesScrollEvent>(Channel.CONFLATED)
-    val scrollEvents = _scrollEvents.receiveAsFlow()
+    private val _scrollEvents = MutableSharedFlow<TitlesScrollEvent>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val scrollEvents = _scrollEvents.asSharedFlow()
 
-    private val workManager = WorkManager.getInstance(application)
-    val workInfo: StateFlow<WorkInfo?> = workManager
-        .getWorkInfosForUniqueWorkFlow("titles_update_work")
-        .map { it.firstOrNull() }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    private val _uiEffects = Channel<TitlesUiEffect>(Channel.BUFFERED)
+    val uiEffects = _uiEffects.receiveAsFlow()
 
     private val todayDateFlow = callbackFlow {
         trySend(LocalDate.now())
@@ -129,7 +115,6 @@ class TitlesViewModel(
     val titles = _titles.asStateFlow()
 
     private val _failedMediaTitleIds = MutableStateFlow<Set<Long>>(emptySet())
-    val failedMediaTitleIds: StateFlow<Set<Long>> = _failedMediaTitleIds.asStateFlow()
 
     private val activeScrapeJobs = ConcurrentHashMap<Long, Job>()
 
@@ -140,14 +125,9 @@ class TitlesViewModel(
     val updatingState: StateFlow<UpdatingState> = repository.updatingState
     val updatingProgress: StateFlow<Float> = repository.updatingProgress
 
-    val innerTimestamps: StateFlow<Boolean> = repository.innerTimestamps.stateIn(viewModelScope,
-        SharingStarted.WhileSubscribed(5000), false)
-    val showSnippets: StateFlow<Boolean> = repository.showSnippets.stateIn(viewModelScope,
-        SharingStarted.WhileSubscribed(5000), false)
-
+    val innerTimestamps: StateFlow<Boolean> = repository.innerTimestamps
+    val showSnippets: StateFlow<Boolean> = repository.showSnippets
     val lastUpdated: StateFlow<Long> = repository.lastTitlesUpdate
-        .stateIn(viewModelScope,
-            SharingStarted.WhileSubscribed(5000), 0)
 
     private val _errState = MutableStateFlow<SummarizationResult.Failure?>(null)
     val errState = _errState.asStateFlow()
@@ -201,20 +181,20 @@ class TitlesViewModel(
     private val _titleCardStates = MutableStateFlow<Set<TitleCardStates>>(emptySet())
     val titleCardStates: StateFlow<Set<TitleCardStates>> = _titleCardStates.asStateFlow()
 
+    private val _expandedBlitzId = MutableStateFlow<Long?>(null)
+    val expandedBlitzId: StateFlow<Long?> = _expandedBlitzId.asStateFlow()
+
     private val _blitzCarouselPositions = MutableStateFlow<Map<String, Pair<Int, Int>>>(emptyMap())
     val blitzCarouselPositions: StateFlow<Map<String, Pair<Int, Int>>> = _blitzCarouselPositions.asStateFlow()
-
-    private val _blitzCardSources = MutableStateFlow<Map<Long, List<SourceMessages>>>(emptyMap())
-    val blitzCardSources: StateFlow<Map<Long, List<SourceMessages>>> = _blitzCardSources.asStateFlow()
-
-    private val _blitzImagePages = MutableStateFlow<Map<Long, Int>>(emptyMap())
-    val blitzImagePages: StateFlow<Map<Long, Int>> = _blitzImagePages.asStateFlow()
 
     private val _mediaPages = MutableStateFlow<Map<Long, Int>>(emptyMap())
     val mediaPages: StateFlow<Map<Long, Int>> = _mediaPages.asStateFlow()
 
     private val _fullscreenMediaState = MutableStateFlow<FullscreenMediaState?>(null)
     val fullscreenMediaState: StateFlow<FullscreenMediaState?> = _fullscreenMediaState.asStateFlow()
+
+    private val _sidePaneOpenAnimated = MutableStateFlow(false)
+    val sidePaneOpenAnimated: StateFlow<Boolean> = _sidePaneOpenAnimated.asStateFlow()
 
     private val _mediaItemBounds = MutableStateFlow<Map<Pair<Long, Int>, ComposeRect>>(emptyMap())
     val mediaItemBounds: StateFlow<Map<Pair<Long, Int>, ComposeRect>> = _mediaItemBounds.asStateFlow()
@@ -224,6 +204,24 @@ class TitlesViewModel(
 
     private val _dynamicMediaUrls = MutableStateFlow<Map<Long, List<MediaWithSource>>>(emptyMap())
     val dynamicMediaUrls: StateFlow<Map<Long, List<MediaWithSource>>> = _dynamicMediaUrls.asStateFlow()
+
+    var savedScrollIndex: Int = 0
+        private set
+    var savedScrollOffset: Int = 0
+        private set
+
+    fun saveFeedScrollPosition(index: Int, offset: Int) {
+        savedScrollIndex = index
+        savedScrollOffset = offset
+    }
+
+    fun markSidePaneOpenAnimated() {
+        _sidePaneOpenAnimated.value = true
+    }
+
+    fun resetSidePaneOpenAnimated() {
+        _sidePaneOpenAnimated.value = false
+    }
 
     fun toggleEmptyMess(newValue: Boolean) {
         _showEmptyMessage.value = newValue
@@ -238,12 +236,12 @@ class TitlesViewModel(
     }
 
     fun scrollToTop() {
-        _scrollEvents.trySend(TitlesScrollEvent.ScrollToTop)
+        _scrollEvents.tryEmit(TitlesScrollEvent.ScrollToTop)
     }
 
     fun scrollToItem(index: Int) {
-        val targetIndex = (index - 2).coerceIn(0, Int.MAX_VALUE)
-        _scrollEvents.trySend(TitlesScrollEvent.ScrollToItem(targetIndex, animated = false))
+        val targetIndex = index.coerceAtLeast(0)
+        _scrollEvents.tryEmit(TitlesScrollEvent.ScrollToItem(targetIndex, animated = true))
     }
 
     fun switchStorylineAndScroll(targetTitleId: Long) {
@@ -274,11 +272,11 @@ class TitlesViewModel(
 
                 val currentState = _titleCardStates.value.find { it.id == targetTitleId }
 
-                val finalIndex = (targetGridIndex - 2).coerceIn(0, Int.MAX_VALUE)
-                _scrollEvents.trySend(TitlesScrollEvent.ScrollToItem(finalIndex, animated = true))
+                val finalIndex = targetGridIndex.coerceAtLeast(0)
+                _scrollEvents.tryEmit(TitlesScrollEvent.ScrollToItem(finalIndex, animated = true))
                 delay(450.milliseconds)
                 if (currentState?.expanded != true) {
-                    toggleTitleExpanded(targetTitleId)
+                    selectTitleExpanded(targetTitleId)
                 }
             }
         }
@@ -324,8 +322,7 @@ class TitlesViewModel(
         }
     }
 
-    @OptIn(ExperimentalMaterial3Api::class)
-    fun handleErrorAction(clipboardManager: ClipboardManager, activity: MainActivity) {
+    fun handleErrorAction() {
         val err = errState.value ?: return
 
         when (err.type) {
@@ -337,27 +334,61 @@ class TitlesViewModel(
                 SummarizationErrorType.FILTER_FAILED,
                 SummarizationErrorType.UNPROCESSED_ITEMS
             ) -> refreshTitles()
-            SummarizationErrorType.JOB_CANCELLED -> requestNotificationPermission(activity)
-            SummarizationErrorType.UNKNOWN_ERROR -> {
-                val copiedText = "${err.cause}"
-                clipboardManager.setText(AnnotatedString(copiedText))
-            }
+            SummarizationErrorType.JOB_CANCELLED -> _uiEffects.trySend(TitlesUiEffect.RequestNotificationPermission)
+            SummarizationErrorType.UNKNOWN_ERROR -> _uiEffects.trySend(TitlesUiEffect.CopyToClipboard("${err.cause}"))
             else -> { }
         }
     }
 
     fun toggleTitleExpanded(id: Long?) {
+        _expandedBlitzId.value = null
+        var anyExpanded = false
         _titleCardStates.update { currentSet ->
-            currentSet.map {
+            val updated = currentSet.map {
                 when (id) {
                     null -> it.copy(expanded = false)
                     else -> {
                         if (it.id == id) {
                             it.copy(expanded = !it.expanded, read = true)
+                        } else if (it.expanded) {
+                            it.copy(expanded = false)
                         } else it
                     }
                 }
+            }
+            anyExpanded = updated.any { it.expanded }
+            updated.toSet()
+        }
+        if (!anyExpanded) {
+            _sidePaneOpenAnimated.value = false
+        }
+    }
+
+    fun selectTitleExpanded(id: Long) {
+        val target = _titles.value.find { it.id == id }
+        if (target?.isBlitz == true) return
+        _expandedBlitzId.value = null
+        _titleCardStates.update { currentSet ->
+            currentSet.map {
+                when (it.id) {
+                    id -> it.copy(expanded = true, read = true)
+                    else -> if (it.expanded) it.copy(expanded = false) else it
+                }
             }.toSet()
+        }
+        loadDynamicMediaUrls(id)
+        markTitleAsRead(id, true)
+    }
+
+    fun setExpandedBlitzId(id: Long?, collapseRegular: Boolean = true) {
+        _expandedBlitzId.value = id
+        if (id != null && collapseRegular) {
+            _titleCardStates.update { currentSet ->
+                currentSet.map {
+                    if (it.expanded) it.copy(expanded = false) else it
+                }.toSet()
+            }
+            _sidePaneOpenAnimated.value = false
         }
     }
 
@@ -394,12 +425,6 @@ class TitlesViewModel(
             _mediaPages.update { it + (id to safeImage) }
         }
 
-        if (_titles.value.find { it.id == id }?.isBlitz == true) {
-            if (_blitzImagePages.value[id] != safeImage) {
-                _blitzImagePages.update { it + (id to safeImage) }
-            }
-        }
-
         _titleCardStates.update { currentSet ->
             var changed = false
             val updated = currentSet.map {
@@ -409,17 +434,6 @@ class TitlesViewModel(
                 } else it
             }
             if (changed) updated.toSet() else currentSet
-        }
-    }
-
-    fun setFullscreenImageForTitle(id: Long, state: Boolean) {
-        if (state) {
-            val currentPage = _mediaPages.value[id]
-                ?: _titleCardStates.value.find { it.id == id }?.currentImage
-                ?: 0
-            openFullscreenMedia(id, currentPage)
-        } else if (_fullscreenMediaState.value?.titleId == id) {
-            closeFullscreenMedia()
         }
     }
 
@@ -550,11 +564,12 @@ class TitlesViewModel(
         val messagesNeedingScrape = if (validOriginals.isNotEmpty()) {
             emptyList()
         } else {
-            allMessages.filter { msg -> msg.link.isNotBlank() }
+            allMessages.filter { msg -> msg.link.isNotBlank() && (msg.source?.showMedia ?: false) }
         }
 
+        val statesById = _titleCardStates.value.associateBy { it.id }
         val sourceOccurrenceMap = _titles.value.flatMap { title ->
-            _titleCardStates.value.find { it.id == title.id }?.sources?.mapNotNull { it.source?.id } ?: emptyList()
+            statesById[title.id]?.sources?.mapNotNull { it.source?.id } ?: emptyList()
         }.groupingBy { it }.eachCount()
 
         if (validOriginals.isNotEmpty() || messagesNeedingScrape.isEmpty()) {
@@ -567,21 +582,26 @@ class TitlesViewModel(
             }
         }
 
-        if (messagesNeedingScrape.isEmpty()) {
-            viewModelScope.launch {
-                val deduped = try {
-                    repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    validOriginals
-                }
-                _dynamicMediaUrls.update { it + (titleId to deduped) }
-                _failedMediaTitleIds.update { it - titleId }
-            }
+        if (activeScrapeJobs[titleId]?.isActive == true) {
             return
         }
 
-        if (activeScrapeJobs[titleId]?.isActive == true) {
+        if (messagesNeedingScrape.isEmpty()) {
+            val job = viewModelScope.launch {
+                try {
+                    val deduped = try {
+                        repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        validOriginals
+                    }
+                    _dynamicMediaUrls.update { it + (titleId to deduped) }
+                    _failedMediaTitleIds.update { it - titleId }
+                } finally {
+                    activeScrapeJobs.remove(titleId, coroutineContext[Job])
+                }
+            }
+            activeScrapeJobs[titleId] = job
             return
         }
 
@@ -661,17 +681,10 @@ class TitlesViewModel(
         }
     }
 
-    suspend fun getSourceMessagesForBlitz(id: Long): List<SourceMessages>? {
-        val title = titles.value.find { it.id == id && it.isBlitz } ?: return null
-        return repository.getMessages(title.ids)?.groupBy { it.source }
-            ?.map { (source, msgs) ->
-                SourceMessages(source, true, msgs)
-            }
-    }
-
     init {
         viewModelScope.launch {
             var lastExpandSources = expandSources.value
+            val cachedMessagesByTitleId = mutableMapOf<Long, Pair<String, List<com.rds.mews.localcore.Message>?>>()
 
             combine(
                 repository.titles.distinctUntilChanged(),
@@ -705,15 +718,31 @@ class TitlesViewModel(
                 }
                 _titles.value = combinedTitles
 
+                val activeIds = combinedTitles.mapTo(HashSet()) { it.id }
+                cachedMessagesByTitleId.keys.retainAll(activeIds)
+
                 val isExpandChanged = lastExpandSources != currentExpandSources
                 lastExpandSources = currentExpandSources
+
+                val resolvedMessagesMap = HashMap<Long, List<com.rds.mews.localcore.Message>?>(combinedTitles.size)
+                for (title in combinedTitles) {
+                    val cached = cachedMessagesByTitleId[title.id]
+                    val messages = if (cached != null && cached.first == title.ids) {
+                        cached.second
+                    } else {
+                        val fetched = if (title.ids.isBlank()) null else repository.getMessages(title.ids)
+                        cachedMessagesByTitleId[title.id] = title.ids to fetched
+                        fetched
+                    }
+                    resolvedMessagesMap[title.id] = messages
+                }
 
                 _titleCardStates.update { currentStates ->
                     val oldStatesMap = currentStates.associateBy { it.id }
 
                     combinedTitles.map { title ->
                         val oldState = oldStatesMap[title.id]
-                        val messages = if (title.ids.isBlank()) null else MewsRepository.getMessages(title.ids)
+                        val messages = resolvedMessagesMap[title.id]
 
                         val newSources = if (messages == null) null else {
                             val groupedMessages = messages.groupBy { it.source }
@@ -762,6 +791,11 @@ class TitlesViewModel(
 sealed interface TitlesScrollEvent {
     data object ScrollToTop : TitlesScrollEvent
     data class ScrollToItem(val id: Int, val animated: Boolean = false) : TitlesScrollEvent
+}
+
+sealed interface TitlesUiEffect {
+    data object RequestNotificationPermission : TitlesUiEffect
+    data class CopyToClipboard(val text: String) : TitlesUiEffect
 }
 
 class TitlesViewModelFactory(private val application: Application) :

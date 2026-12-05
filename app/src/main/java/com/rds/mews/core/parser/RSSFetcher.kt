@@ -564,5 +564,7 @@ fun buildTelegramRssUrl(rawUsername: String, limit: Int = 500): String {
         rawUsername.startsWith("@") -> rawUsername.drop(1)
         else -> rawUsername.trimEnd('/').split("/").last().substringBefore("?")
     }.trim()
-    return "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/$cleanUsername?limit=$limit&key=${MewsRepository.SERVER_KEY}"
+    val hubAddr = MewsRepository.HUB_ADDRESS.trim().removeSuffix("/")
+    val schemeHub = if (hubAddr.startsWith("http://") || hubAddr.startsWith("https://")) hubAddr else "https://$hubAddr"
+    return "$schemeHub/telegram/channel/$cleanUsername?limit=$limit&key=${MewsRepository.SERVER_KEY}"
 }

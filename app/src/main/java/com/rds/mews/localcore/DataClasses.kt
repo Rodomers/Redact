@@ -1,10 +1,8 @@
 package com.rds.mews.localcore
 
 import android.content.Context
-import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.pager.PagerState
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
-import com.rds.mews.MainActivity
 import com.rds.mews.database.main.ThemeEntity
 import com.rds.mews.settings_manager.SummarizationErrorType
 
@@ -81,6 +79,7 @@ sealed interface SummarizationResult {
     ) : SummarizationResult
 }
 
+@Immutable
 data class SettingsUiState(
     val themes: List<ThemeEntity>,
     val useThemesPriority: Boolean,
@@ -90,6 +89,7 @@ data class SettingsUiState(
     val showDates: Boolean,
     val expandSources: Boolean,
     val compactTab: Boolean,
+    val leftHandedMode: Boolean,
     val darkTheme: DarkTheme,
     val appTheme: AppTheme,
     val saveOnCancel: Boolean,
@@ -127,8 +127,13 @@ data class SettingsUiState(
     val titlesPeriods: List<TitlesPeriod>,
     val titlesKeepings: List<TitlesKeeping>,
     val autoUpdateFrequencies: List<AutoUpdateFrequency>,
+    val imageCacheSize: CacheSizeOption,
+    val videoCacheSize: CacheSizeOption,
+    val videoThumbCacheSize: CacheSizeOption,
+    val cacheSizes: List<CacheSizeOption>,
 )
 
+@Immutable
 data class SettingsUiFunctions(
     val setThemePlace: (String, Int) -> Unit,
     val setUseThemesPriority: (Boolean) -> Unit,
@@ -136,6 +141,7 @@ data class SettingsUiFunctions(
     val setBannedNewsScreen: (Boolean) -> Unit,
     val setGeminiScreenOpened: (Boolean) -> Unit,
     val setCompactTab: (Boolean) -> Unit,
+    val setLeftHandedMode: (Boolean) -> Unit,
     val setAppTheme: (AppTheme) -> Unit,
     val setDarkTheme: (DarkTheme) -> Unit,
     val setShowDates: (Boolean) -> Unit,
@@ -160,7 +166,7 @@ data class SettingsUiFunctions(
     val setUserGeminiApi: (List<String>) -> Unit,
     val resetUserGeminiApi: () -> Unit,
     val setProxyEnabled: (Boolean) -> Unit,
-    val setTitlesAlarmUpdate: (Context, () -> Unit, () -> Unit, Boolean, MainActivity) -> Unit,
+    val setTitlesAlarmUpdate: (Context, Boolean) -> Unit,
     val setTitlesAlarmMins: (Context, Int) -> Unit,
     val setTitlesUpdFrequency: (Context, AutoUpdateFrequency) -> Unit,
     val setAlarmsAllowed: (Boolean) -> Unit,
@@ -170,7 +176,10 @@ data class SettingsUiFunctions(
     val addGroupState: (Int, Boolean) -> Unit,
     val changeGroupState: (Int) -> Unit,
     val setGeminiBuffer: (Int, String) -> Unit,
-    val clearFeed: () -> Unit
+    val clearFeed: () -> Unit,
+    val setImageCacheSize: (CacheSizeOption) -> Unit,
+    val setVideoCacheSize: (CacheSizeOption) -> Unit,
+    val setVideoThumbCacheSize: (CacheSizeOption) -> Unit
 )
 
 data class SourcesGroupState(val group: SourceType, val expanded: Boolean)

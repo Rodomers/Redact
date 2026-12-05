@@ -40,7 +40,9 @@ class NetworkMonitor(context: Context) {
         if (hubAddress.isBlank()) return@coroutineScope false
         val httpClient = SharedHttpClient.createInstance(hubAddress, serverKey, enableProxy)
         try {
-            val res = httpClient.get("http://$hubAddress/?key=$serverKey")
+            val addr = hubAddress.trim().removeSuffix("/")
+            val schemeAddr = if (addr.startsWith("http://") || addr.startsWith("https://")) addr else "https://$addr"
+            val res = httpClient.get("$schemeAddr/?key=$serverKey")
             res.status in 200..399
         } catch (_: Exception) {
             false

@@ -214,9 +214,24 @@ object MediaUrlExtractor {
 
         val srcset = el.attr("srcset").ifBlank { el.attr("data-srcset") }
         if (srcset.isNotBlank()) {
-            val firstCandidate = srcset.split(",").firstOrNull()?.trim()?.split(" ")?.firstOrNull()
-            if (!firstCandidate.isNullOrBlank() && !firstCandidate.startsWith("data:", ignoreCase = true)) {
-                return firstCandidate
+            val bestCandidate = srcset.split(",")
+                .mapNotNull { entry ->
+                    val parts = entry.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                    val candidateUrl = parts.firstOrNull()?.takeIf {
+                        it.isNotBlank() && !it.startsWith("data:", ignoreCase = true)
+                    } ?: return@mapNotNull null
+                    val descriptor = parts.getOrNull(1)?.lowercase(Locale.ROOT).orEmpty()
+                    val weight = when {
+                        descriptor.endsWith("w") -> descriptor.removeSuffix("w").toFloatOrNull() ?: 0f
+                        descriptor.endsWith("x") -> (descriptor.removeSuffix("x").toFloatOrNull() ?: 0f) * 1000f
+                        else -> 0f
+                    }
+                    candidateUrl to weight
+                }
+                .maxByOrNull { it.second }
+                ?.first
+            if (!bestCandidate.isNullOrBlank()) {
+                return bestCandidate
             }
         }
 

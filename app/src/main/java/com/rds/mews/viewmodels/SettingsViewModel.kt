@@ -4,14 +4,16 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.rds.mews.MainActivity
 import com.rds.mews.localcore.*
 import com.rds.mews.repositories.MewsRepository
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -21,8 +23,14 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.milliseconds
 
 class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
-    private val _scrollEvents = Channel<SettingsScrollEvent>(Channel.CONFLATED)
-    val scrollEvents = _scrollEvents.receiveAsFlow()
+    private val _scrollEvents = MutableSharedFlow<SettingsScrollEvent>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val scrollEvents = _scrollEvents.asSharedFlow()
+
+    private val _uiEffects = Channel<SettingsUiEffect>(Channel.BUFFERED)
+    val uiEffects = _uiEffects.receiveAsFlow()
 
     private val _showAlarmsSheet = MutableStateFlow(false)
     val showAlarmsSheet: StateFlow<Boolean> = _showAlarmsSheet
@@ -65,10 +73,14 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     val titlesPeriods: List<TitlesPeriod> = repository.titlesPeriodList
     val titlesKeepings: List<TitlesKeeping> = repository.titlesKeepingList
     val autoUpdateFrequencies: List<AutoUpdateFrequency> = repository.autoUpdateFrequencyList
+    val cacheSizes: List<CacheSizeOption> = repository.cacheSizeList
     val geminiModels: List<GeminiModelOption> = repository.geminiModelsList
     val defaultGeminiModel: GeminiModelOption = repository.defaultModel
 
     val compactTabBar: StateFlow<Boolean> = repository.compactTabBar
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val leftHandedMode: StateFlow<Boolean> = repository.leftHandedMode
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val appTheme: StateFlow<AppTheme> = repository.appTheme
@@ -140,6 +152,12 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     val enableEventsNotifications: StateFlow<Boolean> = repository.enableEventsNotification
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    val imageCacheSize: StateFlow<CacheSizeOption> = repository.imageCacheSize
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CacheSizeOption.MB_100)
+    val videoCacheSize: StateFlow<CacheSizeOption> = repository.videoCacheSize
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CacheSizeOption.MB_150)
+    val videoThumbCacheSize: StateFlow<CacheSizeOption> = repository.videoThumbCacheSize
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CacheSizeOption.MB_50)
 
     private val _defaultApiKey = repository.DEFAULT_GEMINI_API_KEY
 
@@ -243,6 +261,7 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     }
 
     fun setCompactTab(value: Boolean) = viewModelScope.launch { repository.setCompactTab(value) }
+    fun setLeftHandedMode(value: Boolean) = viewModelScope.launch { repository.setLeftHandedMode(value) }
 
     fun setAppTheme(value: AppTheme) = viewModelScope.launch { repository.setAppTheme(value) }
 
@@ -305,19 +324,13 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
 
     fun setTitlesAlarmUpdate(
         context: Context,
-        onShowNotificationsSheet: () -> Unit,
-        onShowAlarmsSheet: () -> Unit,
-        value: Boolean,
-        activity: MainActivity
+        value: Boolean
     ) = viewModelScope.launch {
         when {
             !isNotificationPermissionGranted(context) -> {
-                handleNotificationsPermissionRequest(
-                    activity,
-                    onShouldShowDialog = onShowNotificationsSheet
-                )
+                _uiEffects.trySend(SettingsUiEffect.RequestNotificationPermission)
             }
-            !isScheduleExactAlarm(context) -> onShowAlarmsSheet()
+            !isScheduleExactAlarm(context) -> _showAlarmsSheet.value = true
             else -> {
                 repository.setTitlesAlarmUpdate(value)
                 repository.planTitlesUpdate(context, alarmUpdateValue = value)
@@ -355,13 +368,21 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
         _showNotificationSheet.value = value
     }
 
+    fun setImageCacheSize(value: CacheSizeOption) = viewModelScope.launch { repository.setImageCacheSize(value) }
+    fun setVideoCacheSize(value: CacheSizeOption) = viewModelScope.launch { repository.setVideoCacheSize(value) }
+    fun setVideoThumbCacheSize(value: CacheSizeOption) = viewModelScope.launch { repository.setVideoThumbCacheSize(value) }
+
     fun scrollToTop() {
-        _scrollEvents.trySend(SettingsScrollEvent.ScrollToTop)
+        _scrollEvents.tryEmit(SettingsScrollEvent.ScrollToTop)
     }
 }
 
 sealed interface SettingsScrollEvent {
     data object ScrollToTop : SettingsScrollEvent
+}
+
+sealed interface SettingsUiEffect {
+    data object RequestNotificationPermission : SettingsUiEffect
 }
 
 class SettingsViewModelFactory : ViewModelProvider.Factory {

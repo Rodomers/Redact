@@ -41,9 +41,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.roundToIntRect
@@ -66,7 +66,7 @@ fun DetachableOverlayCard(
     actionsContent: @Composable (dismiss: () -> Unit) -> Unit
 ) {
     val context = LocalContext.current
-    val config = LocalConfiguration.current
+    val containerSize = LocalWindowInfo.current.containerSize
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
@@ -88,8 +88,8 @@ fun DetachableOverlayCard(
     val expansionAnim = remember { Animatable(0f) }
     val scrimAnim = remember { Animatable(0f) }
 
-    val isTopQuadrant = remember(config, collapsedBounds) {
-        when (getScreenQuadrant(config, collapsedBounds.roundToIntRect())) {
+    val isTopQuadrant = remember(containerSize, collapsedBounds) {
+        when (getScreenQuadrant(containerSize, collapsedBounds.roundToIntRect())) {
             ScreenQuadrant.TopLeft, ScreenQuadrant.TopRight -> true
             else -> false
         }

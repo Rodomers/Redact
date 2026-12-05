@@ -10,22 +10,26 @@ import com.rds.mews.localcore.RSS
 import com.rds.mews.localcore.SourceType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class SourcesViewModel(private val repository: MewsRepository): ViewModel() {
-    private val _scrollEvents = Channel<SourcesScrollEvent>(Channel.CONFLATED)
-    val scrollEvents = _scrollEvents.receiveAsFlow()
+    private val _scrollEvents = MutableSharedFlow<SourcesScrollEvent>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val scrollEvents = _scrollEvents.asSharedFlow()
 
     private val _rssLinkBuffer = MutableStateFlow("")
     val rssLinkBuffer: StateFlow<String> = _rssLinkBuffer
@@ -167,7 +171,7 @@ class SourcesViewModel(private val repository: MewsRepository): ViewModel() {
     }
 
     fun scrollToTop() {
-        _scrollEvents.trySend(SourcesScrollEvent.ScrollToTop)
+        _scrollEvents.tryEmit(SourcesScrollEvent.ScrollToTop)
     }
 }
 

@@ -13,6 +13,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -31,6 +32,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,6 +42,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -87,7 +90,6 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -125,6 +127,8 @@ import com.rds.mews.localcore.IconButtonInputs
 import com.rds.mews.localcore.MediaWithSource
 import com.rds.mews.localcore.TextButtonInputs
 import com.rds.mews.localcore.getFormattedTimeUnix
+import com.rds.mews.localcore.safeOpenExternalUrl
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
 import com.rds.mews.ui.custom_elements.CustomDropdown
 import com.rds.mews.ui.custom_elements.CustomIconButton
 import com.rds.mews.ui.custom_elements.CustomTextButton
@@ -152,7 +156,6 @@ fun FullScreenImageViewer(
     fallbackBounds: Rect? = null
 ) {
     val density = LocalDensity.current
-    val config = LocalConfiguration.current
     val handler = LocalUriHandler.current
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -172,6 +175,7 @@ fun FullScreenImageViewer(
     }
 
     RootViewOverlay(alwaysOnTop = true) {
+        val adaptiveInfo = LocalAdaptiveLayoutInfo.current
         val pageCount = dynamicMediaUrls.size
         val safeInitialPage = if (pageCount > 0) initialPage.coerceIn(0, pageCount - 1) else 0
         val fullScreenPagerState = rememberPagerState(initialPage = safeInitialPage) { pageCount }
@@ -311,7 +315,7 @@ fun FullScreenImageViewer(
         val swipeAlpha = (1f - (abs(swipeDismissY.value) / 800f)).coerceIn(0f, 1f)
         val backgroundAlpha = transitionAnim.value * swipeAlpha
 
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(dynamicThemeSurfaceColor.copy(alpha = backgroundAlpha))
@@ -325,13 +329,26 @@ fun FullScreenImageViewer(
                 ?: fallbackBounds
                 ?: imageBoundsMap.values.firstOrNull { it != Rect.Zero }
                 ?: Rect.Zero
-            val screenWidth = with(density) { config.screenWidthDp.dp.toPx() }
-            val screenHeight = with(density) { config.screenHeightDp.dp.toPx() }
+            val screenWidth = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val screenHeight = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val rawTargetMediaHeight = if (adaptiveInfo.isTabletop && adaptiveInfo.horizontalHingeBounds != null) {
+                adaptiveInfo.horizontalHingeBounds.top.coerceIn(screenHeight * 0.35f, screenHeight)
+            } else {
+                screenHeight
+            }
+            val targetMediaHeight by animateFloatAsState(
+                targetValue = rawTargetMediaHeight,
+                animationSpec = spring(
+                    dampingRatio = 0.88f,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "tabletopMediaHeight"
+            )
 
             val currentLeft = targetBounds.left + (0f - targetBounds.left) * transitionAnim.value
             val currentTop = targetBounds.top + (0f - targetBounds.top) * transitionAnim.value + (swipeDismissY.value * transitionAnim.value)
             val currentWidth = targetBounds.width + (screenWidth - targetBounds.width) * transitionAnim.value
-            val currentHeight = targetBounds.height + (screenHeight - targetBounds.height) * transitionAnim.value
+            val currentHeight = targetBounds.height + (targetMediaHeight - targetBounds.height) * transitionAnim.value
             val cornerSize = 16.dp * (1f - transitionAnim.value)
 
             Box(
@@ -487,7 +504,7 @@ fun FullScreenImageViewer(
                                                 text = stringResource(R.string.open_in_browser),
                                                 action = {
                                                     val targetLink = mediaItem.message?.link?.takeIf { it.isNotBlank() } ?: mediaUrl
-                                                    handler.openUri(targetLink)
+                                                    safeOpenExternalUrl(handler, targetLink)
                                                 }
                                             ),
                                             defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -647,6 +664,7 @@ fun FullScreenImageViewer(
                         val imageRequest = remember(mediaUrl, retryCount) {
                             coil.request.ImageRequest.Builder(context)
                                 .data(mediaUrl)
+                                .size(coil.size.Size.ORIGINAL)
                                 .diskCachePolicy(coil.request.CachePolicy.ENABLED)
                                 .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
                                 .setParameter("retry_token", retryCount, memoryCacheKey = null)
@@ -869,16 +887,35 @@ fun FullScreenImageViewer(
                     )
                 ) + fadeOut(animationSpec = tween(200)),
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
+                    .align(
+                        if (adaptiveInfo.isWideScreen) {
+                            if (adaptiveInfo.leftHandedMode) Alignment.BottomStart else Alignment.BottomEnd
+                        } else {
+                            Alignment.BottomCenter
+                        }
+                    )
                     .padding(bottom = 24.dp)
-                    .fillMaxWidth()
+                    .then(
+                        if (adaptiveInfo.isWideScreen) {
+                            Modifier
+                                .padding(horizontal = 16.dp)
+                                .widthIn(max = 480.dp)
+                                .fillMaxWidth()
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+                    )
                     .graphicsLayer {
                         alpha = ((transitionAnim.value - 0.25f) / 0.75f).coerceIn(0f, 1f)
                     }
             ) {
                 Box(
                     modifier = Modifier.fillMaxWidth(),
-                    contentAlignment = Alignment.BottomCenter
+                    contentAlignment = if (adaptiveInfo.isWideScreen) {
+                        if (adaptiveInfo.leftHandedMode) Alignment.BottomStart else Alignment.BottomEnd
+                    } else {
+                        Alignment.BottomCenter
+                    }
                 ) {
                     if (dynamicMediaUrls.isNotEmpty()) {
                         val currentPage = fullScreenPagerState.currentPage
@@ -1063,7 +1100,7 @@ fun FullScreenImageViewer(
                                                             text = "$specificSource • ${getFormattedTimeUnix(specificTime)}",
                                                             action = {
                                                                 if (isActivePage) {
-                                                                    link?.let { handler.openUri(it) }
+                                                                    safeOpenExternalUrl(handler, link)
                                                                 }
                                                             }
                                                         ),
@@ -1103,7 +1140,7 @@ fun FullScreenImageViewer(
                                                         text = "$specificSource • ${getFormattedTimeUnix(specificTime)}",
                                                         action = {
                                                             if (isActivePage) {
-                                                                link?.let { handler.openUri(it) }
+                                                                safeOpenExternalUrl(handler, link)
                                                             }
                                                         }
                                                     ),
@@ -1179,7 +1216,6 @@ fun FullScreenImageViewer(
                     transitionState = dropdownTransitionState,
                     buttons = dropdownButtons,
                     inputBounds = buttonBounds,
-                    config = config,
                     density = density,
                     arrowPosition = ArrowPosition.BottomRight,
                     onDismissRequest = { dropdownTransitionState.targetState = false },
@@ -1251,6 +1287,7 @@ fun RootViewOverlay(
     val context = LocalContext.current
     val parentComposition = rememberCompositionContext()
     val parentSaveableStateRegistry = LocalSaveableStateRegistry.current
+    val currentContent by rememberUpdatedState(content)
     val overlayId = remember { UUID.randomUUID() }
 
     DisposableEffect(overlayId, alwaysOnTop) {
@@ -1281,35 +1318,29 @@ fun RootViewOverlay(
                                 indication = null
                             ) { }
                     ) {
-                        content()
+                        currentContent()
                     }
                 }
             }
         }
-        val hierarchyListener = if (alwaysOnTop) {
-            object : ViewGroup.OnHierarchyChangeListener {
-                override fun onChildViewAdded(parent: View?, child: View?) {
-                    if (child !== composeView) {
-                        composeView.post {
-                            if (composeView.isAttachedToWindow) {
-                                composeView.bringToFront()
-                            }
-                        }
-                    }
+        val layoutListener = if (alwaysOnTop) {
+            android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                if (composeView.isAttachedToWindow &&
+                    rootViewGroup.indexOfChild(composeView) != rootViewGroup.childCount - 1
+                ) {
+                    composeView.bringToFront()
                 }
-
-                override fun onChildViewRemoved(parent: View?, child: View?) {}
             }
         } else {
             null
         }
-        if (hierarchyListener != null) {
-            rootViewGroup.setOnHierarchyChangeListener(hierarchyListener)
-        }
         rootViewGroup.addView(composeView)
+        if (layoutListener != null) {
+            rootViewGroup.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+        }
         onDispose {
-            if (hierarchyListener != null) {
-                rootViewGroup.setOnHierarchyChangeListener(null)
+            if (layoutListener != null && rootViewGroup.viewTreeObserver.isAlive) {
+                rootViewGroup.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
             }
             rootViewGroup.removeView(composeView)
         }

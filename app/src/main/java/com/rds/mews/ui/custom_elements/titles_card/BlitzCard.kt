@@ -6,13 +6,13 @@ import android.widget.Toast
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -68,18 +68,21 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -100,7 +103,10 @@ import com.rds.mews.localcore.SourceMessages
 import com.rds.mews.localcore.TextButtonInputs
 import com.rds.mews.localcore.Title
 import com.rds.mews.localcore.TitleCardStates
+import com.rds.mews.localcore.copyTextToClipboard
 import com.rds.mews.localcore.getFormattedTimeUnix
+import com.rds.mews.localcore.safeOpenExternalUrl
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
 import com.rds.mews.ui.custom_elements.CustomDropdown
 import com.rds.mews.ui.custom_elements.CustomIconButton
 import com.rds.mews.ui.custom_elements.CustomTextButton
@@ -124,7 +130,6 @@ private data class IconParams(
 @Composable
 fun BlitzCard(
     title: Title,
-    dateString: String,
     isExpanded: Boolean,
     onToggleExpanded: (Rect?) -> Unit,
     onTogglePin: (Boolean) -> Unit,
@@ -138,13 +143,12 @@ fun BlitzCard(
     onImageClicked: (Int) -> Unit,
     onMediaItemBoundsChanged: (Int, Rect) -> Unit = { _, _ -> },
     onMediaContainerBoundsChanged: (Rect) -> Unit = {},
-    onBanTheme: (String) -> Unit = {},
     customWidth: Dp? = null,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val config = LocalConfiguration.current
-    val clipboardManager = LocalClipboardManager.current
+    val adaptiveInfo = LocalAdaptiveLayoutInfo.current
     val haptics = LocalHapticFeedback.current
 
     val filteredMediaUrls = remember(dynamicMediaUrls) {
@@ -152,8 +156,8 @@ fun BlitzCard(
     }
     val hasMedia = filteredMediaUrls?.isNotEmpty() == true
 
-    val maxCardWidth = (config.screenWidthDp - 36).dp
-    val defaultWidth = if (hasMedia) maxCardWidth else (config.screenWidthDp * 0.7f).dp
+    val maxCardWidth = (config.screenWidthDp - 36).dp.coerceIn(240.dp, 420.dp)
+    val defaultWidth = if (hasMedia) maxCardWidth else (config.screenWidthDp * 0.7f).dp.coerceIn(220.dp, 320.dp)
     val cardWidth = customWidth ?: defaultWidth
 
     var cardBounds by remember { mutableStateOf<Rect?>(null) }
@@ -177,7 +181,7 @@ fun BlitzCard(
     }
 
     val onCopyAction: () -> Unit = {
-        clipboardManager.setText(AnnotatedString(copiedText))
+        copyTextToClipboard(context, copiedText)
         Toast.makeText(context, copiedToastText, Toast.LENGTH_SHORT).show()
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
     }
@@ -204,6 +208,9 @@ fun BlitzCard(
             ),
         shape = Shapes.large,
         color = MaterialTheme.colorScheme.secondaryContainer,
+        border = if (isExpanded && adaptiveInfo.isWideScreen) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
+        } else null,
         shadowElevation = 0.dp
     ) {
         BlitzCardInnerContent(
@@ -227,7 +234,7 @@ fun BlitzCard(
 
 @OptIn(ExperimentalCoilApi::class)
 @Composable
-private fun BlitzCardInnerContent(
+internal fun BlitzCardInnerContent(
     title: Title,
     validMedia: List<MediaWithSource>,
     clickedImageIndex: Int?,
@@ -244,8 +251,17 @@ private fun BlitzCardInnerContent(
     onMediaContainerBoundsChanged: (Rect) -> Unit
 ) {
     val context = LocalContext.current
-    val config = LocalConfiguration.current
     val density = LocalDensity.current
+    val windowContainerSize = LocalWindowInfo.current.containerSize
+    val windowViewportBounds = remember(windowContainerSize) {
+        Rect(0f, 0f, windowContainerSize.width.toFloat(), windowContainerSize.height.toFloat())
+    }
+    val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val mediaBottomOcclusionPx = if (isOverlayMode) {
+        0f
+    } else {
+        with(density) { (86.dp + navBottomPadding).toPx() }
+    }
 
     val dropdownTransitionState = remember { MutableTransitionState(false) }
     var buttonBounds by remember { mutableStateOf<IntRect?>(null) }
@@ -446,6 +462,8 @@ private fun BlitzCardInnerContent(
                             var lastRetryTime by remember(mediaUrl) { mutableLongStateOf(0L) }
                             var isLoadError by remember(mediaUrl) { mutableStateOf(false) }
                             var pageBounds by remember { mutableStateOf<Rect?>(null) }
+                            var mediaCoordinates by remember(page, mediaUrl) { mutableStateOf<LayoutCoordinates?>(null) }
+                            var isMediaVisibleEnough by remember(page, mediaUrl) { mutableStateOf(true) }
 
                             LaunchedEffect(isActiveMediaHost, pageBounds, page) {
                                 val bounds = pageBounds
@@ -500,11 +518,26 @@ private fun BlitzCardInnerContent(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .onGloballyPositioned { coordinates ->
+                                        mediaCoordinates = coordinates
                                         pageBounds = coordinates.boundsInWindow()
+                                        isMediaVisibleEnough = isMediaVisibleFractionAtLeast(
+                                            coordinates = coordinates,
+                                            viewportBounds = windowViewportBounds,
+                                            bottomOcclusionPx = mediaBottomOcclusionPx
+                                        )
                                     }
                                     .combinedClickable(
-                                        enabled = !isImageFullOpened && (!isLoadError || isVideo),
-                                        onClick = { onImageClicked(page) },
+                                        enabled = !isImageFullOpened && (!isLoadError || isVideo) && isMediaVisibleEnough,
+                                        onClick = {
+                                            if (isMediaVisibleFractionAtLeast(
+                                                    coordinates = mediaCoordinates,
+                                                    viewportBounds = windowViewportBounds,
+                                                    bottomOcclusionPx = mediaBottomOcclusionPx
+                                                )
+                                            ) {
+                                                onImageClicked(page)
+                                            }
+                                        },
                                         onLongClick = onLongClick
                                     ),
                                 contentAlignment = Alignment.Center
@@ -651,7 +684,7 @@ private fun BlitzCardInnerContent(
                 var highWidth = (availableForBoth * 0.75f).toInt().coerceAtLeast(lowWidth)
                 var bestTextWidth = (lowWidth + highWidth) / 2
 
-                for (step in 0 until 6) {
+                repeat(6) {
                     val midWidth = (lowWidth + highWidth) / 2
                     val requiredTextHeight = textMeasurable.maxIntrinsicHeight(midWidth)
                     val squareSide = availableForBoth - midWidth
@@ -686,7 +719,6 @@ private fun BlitzCardInnerContent(
                 transitionState = dropdownTransitionState,
                 buttons = dropdownButtons,
                 inputBounds = buttonBounds,
-                config = config,
                 density = density,
                 onDismissRequest = { dropdownTransitionState.targetState = false },
                 arrowPosition = ArrowPosition.BottomRight,
@@ -702,11 +734,10 @@ private fun BlitzCardInnerContent(
 fun BlitzCarouselRow(
     items: List<Title>,
     expandedTitleId: Long? = null,
-    dateStringProvider: (Title) -> String,
     titlesCardStates: Set<TitleCardStates>,
     dynamicMediaUrls: Map<Long, List<MediaWithSource>>,
     sanitizeCopiedText: Boolean,
-    onToggleExpanded: (Title, Rect?, String) -> Unit,
+    onToggleExpanded: (Title, Rect?) -> Unit,
     onTogglePin: (Long, Boolean) -> Unit,
     onLoadMediaUrls: (Long) -> Unit,
     onImageChanged: (Long, Int) -> Unit,
@@ -714,15 +745,12 @@ fun BlitzCarouselRow(
     onMediaItemBoundsChanged: (Long, Int, Rect) -> Unit = { _, _, _ -> },
     onMediaContainerBoundsChanged: (Long, Rect) -> Unit = { _, _ -> },
     markTitleAsRead: (Long, Boolean) -> Unit,
-    onBanTheme: (String) -> Unit = {},
     carouselState: LazyListState = rememberLazyListState(),
     cardImagePages: Map<Long, Int> = emptyMap(),
     fullscreenTitleId: Long? = null,
     fullscreenPage: Int? = null,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier
 ) {
-    val config = LocalConfiguration.current
-
     val isolateHorizontalGestures = remember {
         object : NestedScrollConnection {
             override fun onPostScroll(
@@ -780,15 +808,31 @@ fun BlitzCarouselRow(
             )
         }
     } else {
-        var cachedHeights by remember(items, dynamicMediaUrls, config.screenWidthDp) {
-            mutableStateOf<Map<Long, Int>?>(null)
+        val adaptiveInfo = LocalAdaptiveLayoutInfo.current
+        val carouselMediaSignature = remember(items, dynamicMediaUrls) {
+            items.map { it.id to dynamicMediaUrls[it.id] }
+        }
+        val statesById = remember(titlesCardStates) {
+            titlesCardStates.associateBy { it.id }
+        }
+        var cachedHeights by remember(items, carouselMediaSignature, adaptiveInfo.widthClass) {
+            mutableStateOf<Pair<Int, Map<Long, Int>>?>(null)
         }
 
         SubcomposeLayout(modifier = modifier.fillMaxWidth()) { constraints ->
-            val defaultCardWidthDp = (config.screenWidthDp * 0.7f).dp
-            val maxCardWidthDp = (config.screenWidthDp - 48).dp
+            val availableWidthDp = constraints.maxWidth.toDp()
+            val defaultCardWidthDp = if (adaptiveInfo.isWideScreen) {
+                (availableWidthDp * 0.78f).coerceIn(200.dp, 300.dp)
+            } else {
+                (availableWidthDp * 0.7f).coerceIn(220.dp, 320.dp)
+            }
+            val maxCardWidthDp = if (adaptiveInfo.isWideScreen) {
+                (availableWidthDp - 24.dp).coerceIn(220.dp, 360.dp)
+            } else {
+                (availableWidthDp - 48.dp).coerceIn(240.dp, 420.dp)
+            }
 
-            val defaultHeights = cachedHeights ?: run {
+            val defaultHeights = cachedHeights?.takeIf { it.first == constraints.maxWidth }?.second ?: run {
                 val computed = items.associate { title ->
                     val mediaForTitle = dynamicMediaUrls[title.id]
                     val filteredMedia = mediaForTitle?.filter { (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank() } ?: emptyList()
@@ -798,7 +842,6 @@ fun BlitzCarouselRow(
                     val measuredHeight = subcompose("measure_def_${title.id}") {
                         BlitzCard(
                             title = title,
-                            dateString = "",
                             isExpanded = false,
                             onToggleExpanded = {},
                             onTogglePin = {},
@@ -815,7 +858,7 @@ fun BlitzCarouselRow(
 
                     title.id to measuredHeight
                 }
-                cachedHeights = computed
+                cachedHeights = constraints.maxWidth to computed
                 computed
             }
 
@@ -844,7 +887,7 @@ fun BlitzCarouselRow(
                     verticalAlignment = Alignment.Top,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                     horizontalArrangement = if (items.size == 1) {
-                        Arrangement.End
+                        if (adaptiveInfo.leftHandedMode) Arrangement.Start else Arrangement.End
                     } else {
                         Arrangement.spacedBy(8.dp, Alignment.Start)
                     }
@@ -853,10 +896,9 @@ fun BlitzCarouselRow(
                         items = items,
                         key = { it.id }
                     ) { title ->
-                        val statesItem = titlesCardStates.find { it.id == title.id }
+                        val statesItem = statesById[title.id]
                         val isExpanded = (expandedTitleId == title.id) || (statesItem?.expanded ?: false)
                         val sources = statesItem?.sources
-                        val dateStr = dateStringProvider(title)
                         val mediaForTitle = dynamicMediaUrls[title.id]
 
                         val currentImg = cardImagePages[title.id] ?: statesItem?.currentImage ?: 0
@@ -864,10 +906,9 @@ fun BlitzCarouselRow(
 
                         BlitzCard(
                             title = title,
-                            dateString = dateStr,
                             isExpanded = isExpanded,
                             onToggleExpanded = { bounds ->
-                                onToggleExpanded(title, bounds, dateStr)
+                                onToggleExpanded(title, bounds)
                                 markTitleAsRead(title.id, true)
                             },
                             onTogglePin = { isPinned -> onTogglePin(title.id, isPinned) },
@@ -885,7 +926,6 @@ fun BlitzCarouselRow(
                             onMediaContainerBoundsChanged = { bounds ->
                                 onMediaContainerBoundsChanged(title.id, bounds)
                             },
-                            onBanTheme = onBanTheme,
                             customWidth = cardWidths[title.id]
                         )
                     }
@@ -902,7 +942,6 @@ fun BlitzCarouselRow(
 @Composable
 fun BlitzCardSourceExpansionOverlay(
     title: Title,
-    dateString: String,
     sources: List<SourceMessages>?,
     collapsedBounds: Rect,
     onDismissRequest: () -> Unit,
@@ -957,7 +996,6 @@ fun BlitzCardSourceExpansionOverlay(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BlitzCardActionsContent(
     sources: List<SourceMessages>?,
@@ -996,7 +1034,7 @@ fun BlitzCardActionsContent(
                         CustomTextButton(
                             inputs = TextButtonInputs(
                                 text = buttonText,
-                                action = { handler.openUri(item.link) }
+                                action = { safeOpenExternalUrl(handler, item.link) }
                             ),
                             defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
                             shape = Shapes.large,

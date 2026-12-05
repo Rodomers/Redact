@@ -29,6 +29,8 @@ import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.Options
 import coil.request.SuccessResult
+import coil.size.Size
+import com.rds.mews.core.media.MediaCacheManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -235,7 +237,7 @@ class VideoThumbnailFetcher(
                             ?: retriever.getFrameAtTime(-1L)
                             ?: return@async null
 
-                        val scaledBitmap = scaleBitmapIfNeeded(rawBitmap, 720)
+                        val scaledBitmap = scaleBitmapIfNeeded(rawBitmap, 1080)
 
                         VideoCacheManager.recordMediaSize(
                             url,
@@ -245,8 +247,9 @@ class VideoThumbnailFetcher(
 
                         runCatching {
                             FileOutputStream(thumbFile).use { out ->
-                                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
                             }
+                            MediaCacheManager.enforceThumbnailsCacheLimit(appContext)
                         }
 
                         scaledBitmap
@@ -312,6 +315,7 @@ private suspend fun saveBitmapToGallery(
     try {
         val imageRequest = ImageRequest.Builder(context)
             .data(imageUrl)
+            .size(Size.ORIGINAL)
             .allowHardware(false)
             .build()
 

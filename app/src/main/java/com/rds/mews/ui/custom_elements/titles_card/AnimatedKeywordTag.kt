@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.boundsInWindow
@@ -34,7 +35,8 @@ fun AnimatedKeywordTag(
     maxVisibleYPx: Float,
     onBanTheme: (String) -> Unit,
     haptics: androidx.compose.ui.hapticfeedback.HapticFeedback,
-    shouldAnimate: Boolean = true
+    shouldAnimate: Boolean = true,
+    backgroundColor: Color = MaterialTheme.colorScheme.surfaceContainerLow
 ) {
     val offsetX = remember { Animatable(if (shouldAnimate) 200f else 0f) }
     val alpha = remember { Animatable(if (shouldAnimate) 0f else 1f) }
@@ -89,7 +91,7 @@ fun AnimatedKeywordTag(
                 },
                 toast = stringResource(R.string.titles_card_banned)
             ),
-            defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            defaultBackgroundColor = backgroundColor,
             shape = Shapes.large
         )
     }

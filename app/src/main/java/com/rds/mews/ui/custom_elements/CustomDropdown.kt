@@ -1,6 +1,5 @@
 package com.rds.mews.ui.custom_elements
 
-import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.MutableTransitionState
@@ -23,7 +22,6 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CornerBasedShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -44,9 +42,11 @@ import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
@@ -196,7 +196,6 @@ fun CustomDropdown(
     transitionState: MutableTransitionState<Boolean>,
     buttons: List<TextButtonInputs>,
     inputBounds: IntRect?,
-    config: Configuration,
     density: Density,
     onDismissRequest: () -> Unit,
     animDuration: Int = 200,
@@ -207,15 +206,16 @@ fun CustomDropdown(
     backgroundColor: Color = MaterialTheme.colorScheme.surfaceContainerLow
 ) {
     if (inputBounds != null) {
+        val containerSize = LocalWindowInfo.current.containerSize
         val arrowPosition = when {
             arrowPosition != null -> arrowPosition
             noArrow || timeList -> ArrowPosition.None
-            centeredArrow ?: false -> when (getScreenQuadrant(config, inputBounds)) {
+            centeredArrow ?: false -> when (getScreenQuadrant(containerSize, inputBounds)) {
                 ScreenQuadrant.TopLeft, ScreenQuadrant.TopRight -> ArrowPosition.TopCenter
                 else -> ArrowPosition.BottomCenter
             }
 
-            else -> getArrowPosByBounds(config, inputBounds)
+            else -> getArrowPosByBounds(containerSize, inputBounds)
         }
 
         Popup(
@@ -407,8 +407,8 @@ private fun NPDropdownMenuItem(
     )
 }
 
-private fun getArrowPosByBounds(config: Configuration, bounds: IntRect): ArrowPosition {
-    val screenQuadrant = getScreenQuadrant(config, bounds)
+private fun getArrowPosByBounds(containerSize: IntSize, bounds: IntRect): ArrowPosition {
+    val screenQuadrant = getScreenQuadrant(containerSize, bounds)
 
     return when (screenQuadrant) {
         ScreenQuadrant.TopLeft -> ArrowPosition.TopLeft

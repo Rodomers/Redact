@@ -3,27 +3,31 @@ package com.rds.mews.ui.grids
 import com.rds.mews.ui.custom_elements.bottom_sheet.ApiKeyBottomSheet
 import com.rds.mews.ui.custom_elements.bottom_sheet.CustomErrorBottomSheet
 import com.rds.mews.ui.custom_elements.bottom_sheet.SettingsListBottomSheet
-import android.annotation.SuppressLint
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.pager.rememberPagerState
@@ -34,13 +38,16 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
@@ -50,34 +57,46 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.rds.mews.MainActivity
 import com.rds.mews.R
 import com.rds.mews.localcore.*
-import com.rds.mews.ui.custom_elements.ExpandableContainer
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
+import com.rds.mews.ui.custom_elements.AnimatedKeywordItem
 import com.rds.mews.ui.custom_elements.CustomBottomFootnote
-import com.rds.mews.ui.custom_elements.SettingsItem
 import com.rds.mews.ui.custom_elements.CustomSwitch
 import com.rds.mews.ui.custom_elements.CustomTextButton
 import com.rds.mews.ui.custom_elements.DropdownButton
+import com.rds.mews.ui.custom_elements.ExpandableContainer
+import com.rds.mews.ui.custom_elements.SettingsItem
+import com.rds.mews.ui.custom_elements.bottom_sheet.ReorderableButtonsBottomSheet
 import com.rds.mews.ui.custom_elements.customHeader
 import com.rds.mews.ui.theme.Shapes
+import com.rds.mews.viewmodels.SettingsUiEffect
 import com.rds.mews.viewmodels.SettingsViewModel
-import kotlinx.coroutines.launch
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.runtime.key
-import com.rds.mews.ui.custom_elements.AnimatedKeywordItem
-import com.rds.mews.ui.custom_elements.bottom_sheet.ReorderableButtonsBottomSheet
 
 @Composable
 fun SettingsScreen(
     gridState: LazyGridState,
     modifier: Modifier,
     viewModel: SettingsViewModel,
-    mainActivity: MainActivity,
     bottomSpacer: Dp
 ) {
     val density = LocalDensity.current
+    val context = LocalContext.current
+
+    LaunchedEffect(viewModel, context) {
+        viewModel.uiEffects.collect { effect ->
+            when (effect) {
+                SettingsUiEffect.RequestNotificationPermission -> {
+                    context.findActivityOrNull()?.let { activity ->
+                        handleNotificationsPermissionRequest(
+                            activity = activity,
+                            onShouldShowDialog = { viewModel.setShowNotificationsSheet(true) }
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     val autoupdateScreenOpened by viewModel.autoUpdateScreenOpened.collectAsStateWithLifecycle()
     val bannedNewsScreenOpened by viewModel.bannedNewsScreenOpened.collectAsStateWithLifecycle()
@@ -96,6 +115,7 @@ fun SettingsScreen(
 
     val showDates by viewModel.showDates.collectAsStateWithLifecycle()
     val compactTab by viewModel.compactTabBar.collectAsStateWithLifecycle()
+    val leftHandedMode by viewModel.leftHandedMode.collectAsStateWithLifecycle()
     val appTheme by viewModel.appTheme.collectAsStateWithLifecycle()
     val saveOnCancel by viewModel.saveOnCancel.collectAsStateWithLifecycle()
     val filterTopics by viewModel.filterTopics.collectAsStateWithLifecycle()
@@ -123,6 +143,9 @@ fun SettingsScreen(
     val updateNotifications by viewModel.enableUpdateNotifications.collectAsStateWithLifecycle()
     val eventsNotifications by viewModel.enableEventsNotifications.collectAsStateWithLifecycle()
     val doNotBlockSources by viewModel.doNotBlockSources.collectAsStateWithLifecycle()
+    val imageCacheSize by viewModel.imageCacheSize.collectAsStateWithLifecycle()
+    val videoCacheSize by viewModel.videoCacheSize.collectAsStateWithLifecycle()
+    val videoThumbCacheSize by viewModel.videoThumbCacheSize.collectAsStateWithLifecycle()
 
     val state = SettingsUiState(
         themes = themes,
@@ -133,6 +156,7 @@ fun SettingsScreen(
         showDates = showDates,
         expandSources = expandSources,
         compactTab = compactTab,
+        leftHandedMode = leftHandedMode,
         darkTheme = darkTheme,
         appTheme = appTheme,
         saveOnCancel = saveOnCancel,
@@ -169,7 +193,11 @@ fun SettingsScreen(
         headersNumList = viewModel.headersNumList,
         titlesPeriods = viewModel.titlesPeriods,
         titlesKeepings = viewModel.titlesKeepings,
-        autoUpdateFrequencies = viewModel.autoUpdateFrequencies
+        autoUpdateFrequencies = viewModel.autoUpdateFrequencies,
+        imageCacheSize = imageCacheSize,
+        videoCacheSize = videoCacheSize,
+        videoThumbCacheSize = videoThumbCacheSize,
+        cacheSizes = viewModel.cacheSizes
     )
 
     val functions = remember {
@@ -180,6 +208,7 @@ fun SettingsScreen(
             setBannedNewsScreen = viewModel::setBannedNewsScreen,
             setGeminiScreenOpened = viewModel::setGeminiScreen,
             setCompactTab = viewModel::setCompactTab,
+            setLeftHandedMode = viewModel::setLeftHandedMode,
             setAppTheme = viewModel::setAppTheme,
             setDarkTheme = viewModel::setDarkTheme,
             setDoNotBlockSources = viewModel::setDoNotBlockSources,
@@ -214,7 +243,10 @@ fun SettingsScreen(
             setPlainText = viewModel::setPlainText,
             setKeepUnread = viewModel::setKeepUnread,
             setUpdateNotifications = viewModel::setUpdateNotifications,
-            setEventsNotification = viewModel::setEventsNotifications
+            setEventsNotification = viewModel::setEventsNotifications,
+            setImageCacheSize = viewModel::setImageCacheSize,
+            setVideoCacheSize = viewModel::setVideoCacheSize,
+            setVideoThumbCacheSize = viewModel::setVideoThumbCacheSize
         )
     }
 
@@ -222,7 +254,6 @@ fun SettingsScreen(
         gridState = gridState,
         groupStates = groupStates,
         modifier = modifier,
-        mainActivity = mainActivity,
         density = density,
         state = state,
         functions = functions,
@@ -230,14 +261,12 @@ fun SettingsScreen(
     )
 }
 
-@SuppressLint("MutableCollectionMutableState")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsGrid(
     gridState: LazyGridState,
     groupStates: List<SettingsGroupState>,
     modifier: Modifier,
-    mainActivity: MainActivity,
     density: Density,
     state: SettingsUiState,
     functions: SettingsUiFunctions,
@@ -248,14 +277,13 @@ fun SettingsGrid(
     val sourcesChapterId by remember { mutableIntStateOf(R.string.settings_chapter_sources) }
     val titlesChapterId by remember { mutableIntStateOf(R.string.settings_chapter_titles) }
     val llmChapterId by remember { mutableIntStateOf(R.string.settings_chapter_llm) }
-    val additionalChapterId by remember { mutableIntStateOf(R.string.settings_chapter_additional) }
+    val dataAndStorageChapterId by remember { mutableIntStateOf(R.string.settings_chapter_data_storage) }
 
     val autoUpdateBtnState = remember { MutableTransitionState(state.autoUpdateScreenOpened) }
     val autoUpdateBtnText = stringResource(R.string.setup)
-    val autoUpdateButtonText = remember { mutableStateOf(autoUpdateBtnText) }
-    val autoUpdateButtonInputs = remember {
+    val autoUpdateButtonInputs = remember(autoUpdateBtnText, functions) {
         TextButtonInputs(
-            autoUpdateButtonText.value,
+            autoUpdateBtnText,
             action = {
                 functions.setAutoupdateScreen(true)
                 autoUpdateBtnState.targetState = true
@@ -265,10 +293,9 @@ fun SettingsGrid(
 
     val filterBtnState = remember { MutableTransitionState(state.bannedNewsScreenOpened) }
     val filterBtnText = stringResource(R.string.setup)
-    val filterButtonText = remember { mutableStateOf(filterBtnText) }
-    val filterButtonInputs = remember {
+    val filterButtonInputs = remember(filterBtnText, functions) {
         TextButtonInputs(
-            filterButtonText.value,
+            filterBtnText,
             action = {
                 functions.setBannedNewsScreen(true)
                 filterBtnState.targetState = true
@@ -278,10 +305,9 @@ fun SettingsGrid(
 
     val apiBtnState = remember { MutableTransitionState(state.geminiKeyScreenOpened) }
     val apiBtnText = stringResource(R.string.change)
-    val apiButtonText = remember { mutableStateOf(apiBtnText) }
-    val apiButtonInputs = remember {
+    val apiButtonInputs = remember(apiBtnText, functions) {
         TextButtonInputs(
-            apiButtonText.value,
+            apiBtnText,
             action = {
                 functions.setGeminiScreenOpened(true)
                 apiBtnState.targetState = true
@@ -289,18 +315,30 @@ fun SettingsGrid(
         )
     }
 
-    var themesScreenOpened by remember { mutableStateOf(false) }
-    val themesBtnState = remember { MutableTransitionState(false) }
+    var themesScreenOpened by rememberSaveable { mutableStateOf(false) }
+    val themesBtnState = remember { MutableTransitionState(themesScreenOpened) }
     val themesBtnText = stringResource(R.string.setup)
-    val themesButtonText = remember { mutableStateOf(themesBtnText) }
-    val themesButtonInputs = remember {
+    val themesButtonInputs = remember(themesBtnText) {
         TextButtonInputs(
-            themesButtonText.value,
+            themesBtnText,
             action = {
                 themesScreenOpened = true
                 themesBtnState.targetState = true
             }
         )
+    }
+
+    LaunchedEffect(state.autoUpdateScreenOpened) {
+        autoUpdateBtnState.targetState = state.autoUpdateScreenOpened
+    }
+    LaunchedEffect(state.bannedNewsScreenOpened) {
+        filterBtnState.targetState = state.bannedNewsScreenOpened
+    }
+    LaunchedEffect(state.geminiKeyScreenOpened) {
+        apiBtnState.targetState = state.geminiKeyScreenOpened
+    }
+    LaunchedEffect(themesScreenOpened) {
+        themesBtnState.targetState = themesScreenOpened
     }
 
     var alarmHrsText by remember { mutableIntStateOf(state.alarmMins / 60) }
@@ -315,7 +353,7 @@ fun SettingsGrid(
         functions.addGroupState(sourcesChapterId, true)
         functions.addGroupState(titlesChapterId, true)
         functions.addGroupState(llmChapterId, true)
-        functions.addGroupState(additionalChapterId, false)
+        functions.addGroupState(dataAndStorageChapterId, true)
     }
 
     LaunchedEffect(state.alarmMins) {
@@ -342,12 +380,17 @@ fun SettingsGrid(
         stringResource(sorting.stringId) to { functions.setTitlesSorting(sorting) }
     }
 
+    LaunchedEffect(state.defaultApiCheck, state.headersNum) {
+        if (state.defaultApiCheck && state.headersNum.num > 20) {
+            functions.setTitlesNum(HeadersNum.NUM_20)
+        }
+    }
+
     var titlesDropdownItems = state.headersNumList.map { num ->
         pluralStringResource(num.stringId, num.num, num.num) to { functions.setTitlesNum(num) }
     }
     if (state.defaultApiCheck) {
         titlesDropdownItems = titlesDropdownItems.subList(0, 4)
-        if (state.headersNum.num > 20) functions.setTitlesNum(HeadersNum.NUM_20)
     }
 
     val limitationDropdownItems = state.titlesPeriods.map { period ->
@@ -362,11 +405,21 @@ fun SettingsGrid(
         text to { functions.setTitlesKeeping(keeping) }
     }
 
-    val modelListItemsBuffer = mutableListOf<Pair<String, () -> Unit>>()
-    state.geminiModels.forEach {
-        modelListItemsBuffer += it.displayedName to { functions.setCurrentLlm(it) }
+    val geminiModelDropdownItems = remember(state.geminiModels, functions) {
+        state.geminiModels.map { model ->
+            model.displayedName to { functions.setCurrentLlm(model) }
+        }
     }
-    val geminiModelDropdownItems by remember { mutableStateOf(modelListItemsBuffer) }
+
+    val imageCacheDropdownItems = state.cacheSizes.map { option ->
+        stringResource(R.string.cache_size_mb, option.mb) to { functions.setImageCacheSize(option) }
+    }
+    val videoCacheDropdownItems = state.cacheSizes.map { option ->
+        stringResource(R.string.cache_size_mb, option.mb) to { functions.setVideoCacheSize(option) }
+    }
+    val videoThumbCacheDropdownItems = state.cacheSizes.map { option ->
+        stringResource(R.string.cache_size_mb, option.mb) to { functions.setVideoThumbCacheSize(option) }
+    }
 
     val alarmHrsItems = (0..23).toList().map { num ->
         intTimeToStr(num) to {
@@ -438,13 +491,7 @@ fun SettingsGrid(
                 CustomSwitch(
                     checked = state.titlesAlarmUpdate,
                     onCheckedChange = {
-                        functions.setTitlesAlarmUpdate(
-                            context,
-                            { functions.setShowNotificationsSheet(true) },
-                            { functions.setShowAlarmsSheet(true) },
-                            it,
-                            mainActivity
-                        )
+                        functions.setTitlesAlarmUpdate(context, it)
                     }
                 )
             }
@@ -468,17 +515,6 @@ fun SettingsGrid(
             sheetState = screensState,
             scope = screenScope
         )
-    }
-
-    LaunchedEffect(state.bannedNews) {
-        if (state.bannedNews.none { it.isNotBlank() } && state.bannedNewsScreenOpened) {
-            screenScope.launch { screensState.hide() }
-                .invokeOnCompletion {
-                    if (!screensState.isVisible) {
-                        functions.setBannedNewsScreen(false)
-                    }
-                }
-        }
     }
 
     if (state.bannedNewsScreenOpened) {
@@ -517,7 +553,8 @@ fun SettingsGrid(
                 filterBtnState.targetState = false
             },
             sheetState = screensState,
-            scope = screenScope
+            scope = screenScope,
+            dismissRequested = state.bannedNews.none { it.isNotBlank() }
         )
     }
 
@@ -534,46 +571,19 @@ fun SettingsGrid(
                 text = stringResource(R.string.settings_sheet_api_save),
                 action = {
                     functions.setUserGeminiApi(state.geminiApiBuffer)
-
-                    apiBtnState.targetState = false
-
-                    screenScope.launch {
-                        screensState.hide()
-                    }.invokeOnCompletion {
-                        if (!screensState.isVisible) {
-                            functions.setGeminiScreenOpened(false)
-                        }
-                    }
                 }
             ),
             cancelBtnInputs = TextButtonInputs(
                 text = stringResource(R.string.settings_sheet_api_cancel),
                 action = {
                     apiBtnState.targetState = false
-
-                    screenScope.launch {
-                        screensState.hide()
-                    }.invokeOnCompletion {
-                        if (!screensState.isVisible) {
-                            functions.setGeminiScreenOpened(false)
-                        }
-                    }
+                    functions.setGeminiScreenOpened(false)
                 }
             ),
             resetBtnInputs = TextButtonInputs(
                 text = stringResource(R.string.settings_reset),
                 action = {
                     functions.resetUserGeminiApi()
-
-                    apiBtnState.targetState = false
-
-                    screenScope.launch {
-                        screensState.hide()
-                    }.invokeOnCompletion {
-                        if (!screensState.isVisible) {
-                            functions.setGeminiScreenOpened(false)
-                        }
-                    }
                 }
             ),
             sheetState = screensState,
@@ -612,10 +622,17 @@ fun SettingsGrid(
             cancelBtnText = stringResource(R.string.settings_alarms_sheet_cancel),
             onDismissRequest = { functions.setShowAlarmsSheet(false) },
             onConfirm = {
-                functions.setShowAlarmsSheet(false)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).also { intent ->
-                        mainActivity.startActivity(intent)
+                    val packageIntent = Intent(
+                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        Uri.fromParts("package", context.packageName, null)
+                    )
+                    runCatching {
+                        context.startActivity(packageIntent)
+                    }.onFailure {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+                        }
                     }
                 }
             },
@@ -632,367 +649,601 @@ fun SettingsGrid(
             cancelBtnText = stringResource(R.string.settings_notification_sheet_cancel),
             onDismissRequest = { functions.setShowNotificationsSheet(false) },
             onConfirm = {
-                functions.setShowNotificationsSheet(false)
-                requestNotificationPermission(mainActivity)
+                context.findActivityOrNull()?.let { activity ->
+                    requestNotificationPermission(activity)
+                }
             },
             scope = scope,
             sheetState = bottomSheetState
         )
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(1),
-            modifier = modifier
+    val adaptiveInfo = LocalAdaptiveLayoutInfo.current
+    val appearanceExpanded = groupStates.find { it.group == appearanceChapterId }?.expanded ?: true
+    val sourcesExpanded = groupStates.find { it.group == sourcesChapterId }?.expanded ?: true
+    val titlesExpanded = groupStates.find { it.group == titlesChapterId }?.expanded ?: true
+    val llmExpanded = groupStates.find { it.group == llmChapterId }?.expanded ?: true
+    val dataAndStorageExpanded = groupStates.find { it.group == dataAndStorageChapterId }?.expanded ?: true
+
+    val appearanceEntries: List<@Composable () -> Unit> = listOf(
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_compact_tab),
+                modifier = Modifier.padding(vertical = verticalArrangement),
+            ) {
+                CustomSwitch(
+                    checked = state.compactTab,
+                    onCheckedChange = { functions.setCompactTab(it) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_left_handed_mode),
+                modifier = Modifier.padding(vertical = verticalArrangement),
+            ) {
+                CustomSwitch(
+                    checked = state.leftHandedMode,
+                    onCheckedChange = { functions.setLeftHandedMode(it) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_show_snippets),
+                modifier = Modifier.padding(vertical = verticalArrangement),
+            ) {
+                CustomSwitch(
+                    checked = state.showSnippets,
+                    onCheckedChange = { functions.setShowSnippets(it) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_expand_sources),
+                modifier = Modifier.padding(vertical = verticalArrangement),
+            ) {
+                CustomSwitch(
+                    checked = state.expandSources,
+                    onCheckedChange = { functions.setExpandSources(it) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_endure_time),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.innerTime,
+                    onCheckedChange = { functions.setInnerTime(it) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_app_themes),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = themesDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = themesDropdownItems.indexOfFirst { it.first == stringResource(state.appTheme.themeName) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_color_scheme),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = colorSchemeDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.darkThemes.indexOfFirst(state.darkTheme::equals)
+                )
+            }
+        }
+    )
+
+    val sourcesEntries: List<@Composable () -> Unit> = listOf(
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_event_notifications),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.enableEventsNotification,
+                    onCheckedChange = { functions.setEventsNotification(it) }
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_do_not_block_sources),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.doNotBlockSources,
+                    onCheckedChange = { functions.setDoNotBlockSources(it) }
+                )
+            }
+        }
+    )
+
+    val titlesEntries: List<@Composable () -> Unit> = buildList {
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_update_notifications),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.enableUpdateNotifications,
+                    onCheckedChange = { functions.setUpdateNotifications(it) }
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_save_on_cancel),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.saveOnCancel,
+                    onCheckedChange = { functions.setSaveOnCancel(it) }
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_keep_unread),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.keepUnreadTitles,
+                    onCheckedChange = { functions.setKeepUnread(it) }
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_titles_copy_plain_text),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomSwitch(
+                    checked = state.copyPlainText,
+                    onCheckedChange = { functions.setPlainText(it) }
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_titles_sorting),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = sortingDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.titleSortingList.indexOfFirst(state.titlesSorting::equals)
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_maximum_headers),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = titlesDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.headersNumList.indexOfFirst(state.headersNum::equals)
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_news_period),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = limitationDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.titlesPeriods.indexOfFirst(state.titlesPeriod::equals)
+                )
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_news_keeping),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = keepingsDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.titlesKeepings.indexOfFirst(state.titlesKeeping::equals)
+                )
+            }
+        }
+        if (state.themes.isNotEmpty()) {
+            add {
+                SettingsItem(
+                    text = stringResource(R.string.settings_themes),
+                    modifier = Modifier.padding(vertical = verticalArrangement)
+                ) {
+                    CustomTextButton(
+                        inputs = themesButtonInputs,
+                        modifier = Modifier
+                            .wrapContentSize()
+                            .widthIn(min = 150.dp, max = 250.dp),
+                        shape = Shapes.large,
+                        defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                            alpha = 0.98f
+                        ),
+                        transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
+                        transitionState = themesBtnState,
+                        textColor = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_titles_auto_update),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomTextButton(
+                    inputs = autoUpdateButtonInputs,
+                    modifier = Modifier
+                        .wrapContentSize()
+                        .widthIn(min = 150.dp, max = 250.dp),
+                    shape = Shapes.large,
+                    defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                        alpha = 0.98f
+                    ),
+                    transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
+                    transitionState = autoUpdateBtnState,
+                    textColor = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+    }
+
+    val llmEntries: List<@Composable () -> Unit> = buildList {
+        if (!state.defaultApiCheck) {
+            add {
+                SettingsItem(
+                    text = stringResource(R.string.settings_filter_topics),
+                    modifier = Modifier.padding(vertical = verticalArrangement)
+                ) {
+                    CustomSwitch(
+                        checked = state.filterTopics,
+                        onCheckedChange = { functions.setFilterTopics(it) }
+                    )
+                }
+            }
+            add {
+                SettingsItem(
+                    text = stringResource(R.string.settings_gemini_model),
+                    modifier = Modifier.padding(vertical = verticalArrangement)
+                ) {
+                    DropdownButton(
+                        buttons = geminiModelDropdownItems.map { (text, action) ->
+                            text to { action() }
+                        },
+                        density = density,
+                        cornerShape = Shapes.large,
+                        initialSelectedIndex = geminiModelDropdownItems.indexOfFirst { item ->
+                            state.geminiModels.find { it.displayedName == item.first } == state.currentLlmModel
+                        }.coerceAtLeast(0)
+                    )
+                }
+            }
+        }
+        add {
+            SettingsItem(
+                text = stringResource(R.string.settings_gemini_api_key),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                CustomTextButton(
+                    inputs = apiButtonInputs,
+                    modifier = Modifier
+                        .wrapContentSize()
+                        .widthIn(min = 150.dp, max = 250.dp),
+                    shape = Shapes.large,
+                    defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                        alpha = 0.98f
+                    ),
+                    transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
+                    transitionState = apiBtnState,
+                    textColor = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+        if (state.bannedNews.any { it.isNotBlank() }) {
+            add {
+                SettingsItem(
+                    text = stringResource(R.string.settings_banned_news),
+                    modifier = Modifier.padding(vertical = verticalArrangement)
+                ) {
+                    CustomTextButton(
+                        inputs = filterButtonInputs,
+                        modifier = Modifier
+                            .wrapContentSize()
+                            .widthIn(min = 150.dp, max = 250.dp),
+                        shape = Shapes.large,
+                        defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                            alpha = 0.98f
+                        ),
+                        transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
+                        transitionState = filterBtnState,
+                        textColor = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+
+    val dataAndStorageEntries: List<@Composable () -> Unit> = listOf(
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_image_cache_size),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = imageCacheDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.cacheSizes.indexOfFirst(state.imageCacheSize::equals).coerceAtLeast(0)
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_video_cache_size),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = videoCacheDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.cacheSizes.indexOfFirst(state.videoCacheSize::equals).coerceAtLeast(0)
+                )
+            }
+        },
+        {
+            SettingsItem(
+                text = stringResource(R.string.settings_video_thumb_cache_size),
+                modifier = Modifier.padding(vertical = verticalArrangement)
+            ) {
+                DropdownButton(
+                    buttons = videoThumbCacheDropdownItems,
+                    density = density,
+                    cornerShape = Shapes.large,
+                    initialSelectedIndex = state.cacheSizes.indexOfFirst(state.videoThumbCacheSize::equals).coerceAtLeast(0)
+                )
+            }
+        }
+    )
+
+    val gridColumns = if (adaptiveInfo.isExpanded) GridCells.Fixed(2) else GridCells.Fixed(1)
+    val targetSettingsBias = if (adaptiveInfo.leftHandedMode) -1f else 1f
+    val settingsBias by animateFloatAsState(
+        targetValue = targetSettingsBias,
+        animationSpec = spring(
+            dampingRatio = 0.92f,
+            stiffness = 260f
+        ),
+        label = "SettingsHorizontalBias"
+    )
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = BiasAlignment(horizontalBias = settingsBias, verticalBias = -1f)
+    ) {
+        val hingeBounds = adaptiveInfo.verticalHingeBounds
+        val targetMediumMaxWidth = if (adaptiveInfo.isMedium) {
+            if (hingeBounds != null) {
+                val activeHalfWidth = if (adaptiveInfo.leftHandedMode) {
+                    with(density) { (hingeBounds.left - adaptiveInfo.containerWindowLeftPx).toDp() }
+                } else {
+                    maxWidth - with(density) { (hingeBounds.right - adaptiveInfo.containerWindowLeftPx).toDp() }
+                }
+                minOf(520.dp, activeHalfWidth.coerceAtLeast(260.dp))
+            } else {
+                520.dp
+            }
+        } else {
+            maxWidth
+        }
+        val animatedMediumMaxWidth by animateDpAsState(
+            targetValue = targetMediumMaxWidth,
+            animationSpec = spring(
+                dampingRatio = 0.88f,
+                stiffness = 340f
+            ),
+            label = "SettingsColumnWidth"
+        )
+        val gridContainerModifier = when {
+            adaptiveInfo.isMedium -> Modifier
+                .widthIn(max = animatedMediumMaxWidth)
                 .fillMaxSize()
-                .padding(horizontal = 10.dp),
-            contentPadding = WindowInsets.statusBars.asPaddingValues(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            else -> Modifier.fillMaxSize()
+        }
+
+        val expandedHorizontalSpacing = if (adaptiveInfo.isExpanded && hingeBounds != null) {
+            val hingeWidthDp = with(density) { hingeBounds.width.toDp() }
+            maxOf(20.dp, hingeWidthDp + 16.dp)
+        } else {
+            20.dp
+        }
+        val animatedHorizontalSpacing by animateDpAsState(
+            targetValue = expandedHorizontalSpacing,
+            animationSpec = spring(
+                dampingRatio = 0.88f,
+                stiffness = 340f
+            ),
+            label = "SettingsHorizontalSpacing"
+        )
+
+        LazyVerticalGrid(
+            columns = gridColumns,
+            modifier = gridContainerModifier
+                .padding(horizontal = if (adaptiveInfo.isWideScreen) 16.dp else 10.dp),
+            contentPadding = PaddingValues(top = 56.dp),
+            horizontalArrangement = Arrangement.spacedBy(animatedHorizontalSpacing),
             state = gridState
         ) {
             customHeader(
                 textId = appearanceChapterId,
-                isExpanded = groupStates.find { it.group == appearanceChapterId }?.expanded ?: true,
+                isExpanded = appearanceExpanded,
                 onHeaderClick = { functions.changeGroupState(appearanceChapterId) }
             )
-            item {
-                ExpandableContainer(
-                    visible = groupStates.find { it.group == appearanceChapterId }?.expanded ?: true
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        SettingsItem(
-                            text = stringResource(R.string.settings_compact_tab),
-                            modifier = Modifier.padding(vertical = verticalArrangement),
-                        ) {
-                            CustomSwitch(
-                                checked = state.compactTab,
-                                onCheckedChange = { functions.setCompactTab(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_show_snippets),
-                            modifier = Modifier.padding(vertical = verticalArrangement),
-                        ) {
-                            CustomSwitch(
-                                checked = state.showSnippets,
-                                onCheckedChange = { functions.setShowSnippets(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_expand_sources),
-                            modifier = Modifier.padding(vertical = verticalArrangement),
-                        ) {
-                            CustomSwitch(
-                                checked = state.expandSources,
-                                onCheckedChange = { functions.setExpandSources(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_endure_time),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.innerTime,
-                                onCheckedChange = { functions.setInnerTime(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_app_themes),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            DropdownButton(
-                                buttons = themesDropdownItems,
-                                density = density,
-                                cornerShape = Shapes.large,
-                                initialSelectedIndex = themesDropdownItems.indexOfFirst{ it.first == stringResource(state.appTheme.themeName) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_color_scheme),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            DropdownButton(
-                                buttons = colorSchemeDropdownItems,
-                                density = density,
-                                cornerShape = Shapes.large,
-                                initialSelectedIndex = state.darkThemes.indexOfFirst(state.darkTheme::equals)
-                            )
-                        }
+            if (adaptiveInfo.isExpanded) {
+                items(
+                    count = appearanceEntries.size,
+                    key = { index -> "appearance_$index" }
+                ) { index ->
+                    ExpandableContainer(visible = appearanceExpanded) {
+                        appearanceEntries[index]()
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ExpandableContainer(visible = appearanceExpanded) {
                         Spacer(modifier = Modifier.height(16.dp))
+                    }
+                }
+            } else {
+                item {
+                    ExpandableContainer(visible = appearanceExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            appearanceEntries.forEach { entry -> entry() }
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
                     }
                 }
             }
 
             customHeader(
                 textId = sourcesChapterId,
-                isExpanded = groupStates.find { it.group == sourcesChapterId }?.expanded ?: true,
+                isExpanded = sourcesExpanded,
                 onHeaderClick = { functions.changeGroupState(sourcesChapterId) }
             )
-            item {
-                ExpandableContainer(
-                    visible = groupStates.find { it.group == sourcesChapterId }?.expanded ?: true
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        SettingsItem(
-                            text = stringResource(R.string.settings_event_notifications),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.enableEventsNotification,
-                                onCheckedChange = { functions.setEventsNotification(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_do_not_block_sources),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.doNotBlockSources,
-                                onCheckedChange = { functions.setDoNotBlockSources(it) }
-                            )
-                        }
+            if (adaptiveInfo.isExpanded) {
+                items(
+                    count = sourcesEntries.size,
+                    key = { index -> "sources_$index" }
+                ) { index ->
+                    ExpandableContainer(visible = sourcesExpanded) {
+                        sourcesEntries[index]()
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ExpandableContainer(visible = sourcesExpanded) {
                         Spacer(modifier = Modifier.height(16.dp))
+                    }
+                }
+            } else {
+                item {
+                    ExpandableContainer(visible = sourcesExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            sourcesEntries.forEach { entry -> entry() }
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
                     }
                 }
             }
 
             customHeader(
                 textId = titlesChapterId,
-                isExpanded = groupStates.find { it.group == titlesChapterId }?.expanded ?: true,
+                isExpanded = titlesExpanded,
                 onHeaderClick = { functions.changeGroupState(titlesChapterId) }
             )
-            item {
-                ExpandableContainer(
-                    visible = groupStates.find { it.group == titlesChapterId }?.expanded ?: true
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        SettingsItem(
-                            text = stringResource(R.string.settings_update_notifications),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.enableUpdateNotifications,
-                                onCheckedChange = { functions.setUpdateNotifications(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_save_on_cancel),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.saveOnCancel,
-                                onCheckedChange = { functions.setSaveOnCancel(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_keep_unread),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.keepUnreadTitles,
-                                onCheckedChange = { functions.setKeepUnread(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_titles_copy_plain_text),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = state.copyPlainText,
-                                onCheckedChange = { functions.setPlainText(it) }
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_titles_sorting),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            DropdownButton(
-                                buttons = sortingDropdownItems,
-                                density = density,
-                                cornerShape = Shapes.large,
-                                initialSelectedIndex = state.titleSortingList.indexOfFirst(state.titlesSorting::equals)
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_maximum_headers),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            DropdownButton(
-                                buttons = titlesDropdownItems,
-                                density = density,
-                                cornerShape = Shapes.large,
-                                initialSelectedIndex = state.headersNumList.indexOfFirst(state.headersNum::equals)
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_news_period),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            DropdownButton(
-                                buttons = limitationDropdownItems,
-                                density = density,
-                                cornerShape = Shapes.large,
-                                initialSelectedIndex = state.titlesPeriods.indexOfFirst(state.titlesPeriod::equals)
-                            )
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_news_keeping),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            DropdownButton(
-                                buttons = keepingsDropdownItems,
-                                density = density,
-                                cornerShape = Shapes.large,
-                                initialSelectedIndex = state.titlesKeepings.indexOfFirst(state.titlesKeeping::equals)
-                            )
-                        }
-                        if (state.themes.isNotEmpty()) {
-                            SettingsItem(
-                                text = stringResource(R.string.settings_themes),
-                                modifier = Modifier.padding(vertical = verticalArrangement)
-                            ) {
-                                CustomTextButton(
-                                    inputs = themesButtonInputs,
-                                    modifier = Modifier
-                                        .wrapContentSize()
-                                        .widthIn(min = 150.dp, max = 250.dp),
-                                    shape = Shapes.large,
-                                    defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
-                                        alpha = 0.98f
-                                    ),
-                                    transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    transitionState = themesBtnState,
-                                    textColor = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_titles_auto_update),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomTextButton(
-                                inputs = autoUpdateButtonInputs,
-                                modifier = Modifier
-                                    .wrapContentSize()
-                                    .widthIn(min = 150.dp, max = 250.dp),
-                                shape = Shapes.large,
-                                defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
-                                    alpha = 0.98f
-                                ),
-                                transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
-                                transitionState = autoUpdateBtnState,
-                                textColor = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
+            if (adaptiveInfo.isExpanded) {
+                items(
+                    count = titlesEntries.size,
+                    key = { index -> "titles_$index" }
+                ) { index ->
+                    ExpandableContainer(visible = titlesExpanded) {
+                        titlesEntries[index]()
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ExpandableContainer(visible = titlesExpanded) {
                         Spacer(modifier = Modifier.height(16.dp))
+                    }
+                }
+            } else {
+                item {
+                    ExpandableContainer(visible = titlesExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            titlesEntries.forEach { entry -> entry() }
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
                     }
                 }
             }
 
             customHeader(
                 textId = llmChapterId,
-                isExpanded = groupStates.find { it.group == llmChapterId }?.expanded ?: true,
+                isExpanded = llmExpanded,
                 onHeaderClick = { functions.changeGroupState(llmChapterId) }
             )
-            item {
-                ExpandableContainer(
-                    visible = groupStates.find { it.group == llmChapterId }?.expanded ?: true
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        if (!state.defaultApiCheck) {
-                            SettingsItem(
-                                text = stringResource(R.string.settings_filter_topics),
-                                modifier = Modifier.padding(vertical = verticalArrangement)
-                            ) {
-                                CustomSwitch(
-                                    checked = state.filterTopics,
-                                    onCheckedChange = { functions.setFilterTopics(it) }
-                                )
-                            }
-                            SettingsItem(
-                                text = stringResource(R.string.settings_gemini_model),
-                                modifier = Modifier.padding(vertical = verticalArrangement)
-                            ) {
-                                DropdownButton(
-                                    buttons = geminiModelDropdownItems.map { (text, action) ->
-                                        text to { action() }
-                                    },
-                                    density = density,
-                                    cornerShape = Shapes.large,
-                                    initialSelectedIndex = geminiModelDropdownItems.indexOfFirst { item ->
-                                        state.geminiModels.find { it.displayedName == item.first } == state.currentLlmModel
-                                    }.coerceAtLeast(0)
-                                )
-                            }
-                        }
-                        SettingsItem(
-                            text = stringResource(R.string.settings_gemini_api_key),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomTextButton(
-                                inputs = apiButtonInputs,
-                                modifier = Modifier
-                                    .wrapContentSize()
-                                    .widthIn(min = 150.dp, max = 250.dp),
-                                shape = Shapes.large,
-                                defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
-                                    alpha = 0.98f
-                                ),
-                                transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
-                                transitionState = apiBtnState,
-                                textColor = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (state.bannedNews.any { it.isNotBlank() }) {
-                            SettingsItem(
-                                text = stringResource(R.string.settings_banned_news),
-                                modifier = Modifier.padding(vertical = verticalArrangement)
-                            ) {
-                                CustomTextButton(
-                                    inputs = filterButtonInputs,
-                                    modifier = Modifier
-                                        .wrapContentSize()
-                                        .widthIn(min = 150.dp, max = 250.dp),
-                                    shape = Shapes.large,
-                                    defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
-                                        alpha = 0.98f
-                                    ),
-                                    transitionBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    transitionState = filterBtnState,
-                                    textColor = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
+            if (adaptiveInfo.isExpanded) {
+                items(
+                    count = llmEntries.size,
+                    key = { index -> "llm_$index" }
+                ) { index ->
+                    ExpandableContainer(visible = llmExpanded) {
+                        llmEntries[index]()
+                    }
+                }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ExpandableContainer(visible = llmExpanded) {
                         Spacer(modifier = Modifier.height(16.dp))
+                    }
+                }
+            } else {
+                item {
+                    ExpandableContainer(visible = llmExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            llmEntries.forEach { entry -> entry() }
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
                     }
                 }
             }
 
             customHeader(
-                textId = additionalChapterId,
-                isExpanded = groupStates.find { it.group == additionalChapterId }?.expanded ?: true,
-                onHeaderClick = { functions.changeGroupState(additionalChapterId) }
+                textId = dataAndStorageChapterId,
+                isExpanded = dataAndStorageExpanded,
+                onHeaderClick = { functions.changeGroupState(dataAndStorageChapterId) }
             )
-            item {
-                ExpandableContainer(
-                    visible = groupStates.find { it.group == additionalChapterId }?.expanded ?: true
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        SettingsItem(
-                            text = stringResource(R.string.settings_enable_proxy),
-                            modifier = Modifier.padding(vertical = verticalArrangement)
-                        ) {
-                            CustomSwitch(
-                                checked = false,
-                                onCheckedChange = { functions.setProxyEnabled(it) },
-                                enabled = false
-                            )
+            if (adaptiveInfo.isExpanded) {
+                items(
+                    count = dataAndStorageEntries.size,
+                    key = { index -> "data_storage_$index" }
+                ) { index ->
+                    ExpandableContainer(visible = dataAndStorageExpanded) {
+                        dataAndStorageEntries[index]()
+                    }
+                }
+            } else {
+                item {
+                    ExpandableContainer(visible = dataAndStorageExpanded) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            dataAndStorageEntries.forEach { entry -> entry() }
                         }
                     }
                 }
             }
 
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 CustomBottomFootnote(
                     stringResource(
                         R.string.settings_footnote_text,
@@ -1002,7 +1253,7 @@ fun SettingsGrid(
                 )
             }
 
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 Spacer(modifier = Modifier.height(bottomSpacer))
             }
         }

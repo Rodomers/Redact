@@ -32,19 +32,23 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheEvictor
+import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.CacheWriter
-import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+import com.rds.mews.localcore.CacheSizeOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.TreeSet
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import kotlin.coroutines.resume
@@ -72,14 +76,94 @@ fun formatMediaDuration(durationMs: Long): String {
 }
 
 @OptIn(UnstableApi::class)
+private class DynamicLruCacheEvictor(initialMaxBytes: Long) : CacheEvictor {
+    private val lock = Any()
+    @Volatile
+    private var maxBytes: Long = initialMaxBytes
+    private var currentSize: Long = 0L
+    private val leastRecentlyUsed = TreeSet<CacheSpan> { lhs, rhs ->
+        val delta = lhs.lastTouchTimestamp - rhs.lastTouchTimestamp
+        if (delta == 0L) lhs.compareTo(rhs)
+        else if (lhs.lastTouchTimestamp < rhs.lastTouchTimestamp) -1 else 1
+    }
+
+    override fun requiresCacheSpanTouches(): Boolean = true
+
+    override fun onCacheInitialized() {}
+
+    override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) {
+        if (length != C.LENGTH_UNSET.toLong()) {
+            evictCache(cache, length)
+        }
+    }
+
+    override fun onSpanAdded(cache: Cache, span: CacheSpan) {
+        synchronized(lock) {
+            leastRecentlyUsed.add(span)
+            currentSize += span.length
+        }
+        evictCache(cache, 0L)
+    }
+
+    override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
+        synchronized(lock) {
+            if (leastRecentlyUsed.remove(span)) {
+                currentSize = (currentSize - span.length).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
+        onSpanRemoved(cache, oldSpan)
+        onSpanAdded(cache, newSpan)
+    }
+
+    fun updateMaxBytes(cache: Cache, newMaxBytes: Long) {
+        maxBytes = newMaxBytes
+        evictCache(cache, 0L)
+    }
+
+    private fun evictCache(cache: Cache, requiredSpace: Long) {
+        while (true) {
+            val candidate = synchronized(lock) {
+                if (currentSize + requiredSpace > maxBytes && leastRecentlyUsed.isNotEmpty()) {
+                    leastRecentlyUsed.first()
+                } else {
+                    null
+                }
+            } ?: break
+            runCatching { cache.removeSpan(candidate) }
+            synchronized(lock) {
+                if (leastRecentlyUsed.firstOrNull() === candidate) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
 object VideoCacheManager {
-    private const val MAX_CACHE_BYTES = 150L * 1024L * 1024L
+    @Volatile
+    private var configuredMaxBytes: Long = CacheSizeOption.MB_150.bytes
+
+    @Volatile
+    private var cacheEvictor: DynamicLruCacheEvictor? = null
 
     @Volatile
     private var simpleCache: SimpleCache? = null
     private val preloadedBytesByUrl = ConcurrentHashMap<String, Long>()
     private val mediaSizesByUrl = ConcurrentHashMap<String, Size>()
     private val preloadSemaphore = Semaphore(2)
+
+    fun updateMaxCacheBytes(maxBytes: Long) {
+        configuredMaxBytes = maxBytes
+        val existingCache = simpleCache
+        val existingEvictor = cacheEvictor
+        if (existingCache != null && existingEvictor != null) {
+            existingEvictor.updateMaxBytes(existingCache, maxBytes)
+        }
+    }
 
     fun recordMediaSize(url: String, width: Float, height: Float) {
         if (url.isNotBlank() && width.isFinite() && height.isFinite() && width > 0f && height > 0f) {
@@ -95,7 +179,8 @@ object VideoCacheManager {
                 val appContext = context.applicationContext
                 val cacheDir = File(appContext.cacheDir, "video_media_cache")
                 val databaseProvider = StandaloneDatabaseProvider(appContext)
-                val evictor = LeastRecentlyUsedCacheEvictor(MAX_CACHE_BYTES)
+                val evictor = DynamicLruCacheEvictor(configuredMaxBytes)
+                cacheEvictor = evictor
                 SimpleCache(cacheDir, evictor, databaseProvider).also {
                     simpleCache = it
                 }

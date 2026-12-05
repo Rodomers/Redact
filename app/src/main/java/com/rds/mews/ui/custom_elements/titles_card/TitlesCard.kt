@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.Spring
@@ -12,6 +13,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,6 +21,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -57,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,18 +91,17 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,6 +114,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.roundToIntRect
 import androidx.compose.ui.unit.sp
+import coil.annotation.ExperimentalCoilApi
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -124,9 +128,12 @@ import com.rds.mews.localcore.SourceMessages
 import com.rds.mews.localcore.TextButtonInputs
 import com.rds.mews.localcore.Title
 import com.rds.mews.localcore.TitleSorting
+import com.rds.mews.localcore.copyTextToClipboard
 import com.rds.mews.localcore.getFormattedTimeUnix
+import com.rds.mews.localcore.safeOpenExternalUrl
 import com.rds.mews.ui.custom_elements.AnimatedSegmentedControl
 import com.rds.mews.ui.custom_elements.CustomDropdown
+import com.rds.mews.ui.custom_elements.CustomHeaderContent
 import com.rds.mews.ui.custom_elements.CustomIconButton
 import com.rds.mews.ui.custom_elements.CustomTextButton
 import com.rds.mews.ui.custom_elements.ExpandableContainer
@@ -171,24 +178,31 @@ fun TitlesCard(
     onImageClicked: (Int) -> Unit,
     onMediaItemBoundsChanged: (Int, Rect) -> Unit = { _, _ -> },
     onMediaContainerBoundsChanged: (Rect) -> Unit = {},
+    renderPopupOverlay: Boolean = true,
+    isSelectedInPane: Boolean = false,
+    onBoundsChanged: (Rect) -> Unit = {},
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier
 ) {
     var collapsedBounds by remember { mutableStateOf<Rect?>(null) }
     var isPopupReady by remember { mutableStateOf(false) }
-    val expansionAnim = remember { Animatable(if (isExpanded) 1f else 0f) }
+    val expansionAnim = remember { Animatable(if (isExpanded && renderPopupOverlay) 1f else 0f) }
     val isRead = title.isRead
 
     val filteredMediaUrls = remember(dynamicMediaUrls) {
         dynamicMediaUrls?.filter { (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank() }
     }
 
-    LaunchedEffect(isExpanded, expansionAnim.value == 0f) {
-        if (!isExpanded && expansionAnim.value == 0f) {
+    LaunchedEffect(isExpanded, renderPopupOverlay, expansionAnim.value == 0f) {
+        if ((!isExpanded || !renderPopupOverlay) && expansionAnim.value == 0f) {
             isPopupReady = false
         }
     }
 
-    LaunchedEffect(isExpanded, isPopupReady) {
+    LaunchedEffect(isExpanded, isPopupReady, renderPopupOverlay) {
+        if (!renderPopupOverlay) {
+            expansionAnim.snapTo(0f)
+            return@LaunchedEffect
+        }
         if (isExpanded) {
             if (isPopupReady) {
                 expansionAnim.animateTo(
@@ -204,7 +218,20 @@ fun TitlesCard(
         }
     }
 
-    val showPopup = expansionAnim.value > 0f || isExpanded
+    val showPopup = renderPopupOverlay && (expansionAnim.value > 0f || isExpanded)
+    val selectedScale by animateFloatAsState(
+        targetValue = if (isSelectedInPane) 0.965f else 1f,
+        animationSpec = spring(
+            dampingRatio = 0.85f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "selectedCardScale"
+    )
+    val animatedCardColor by animateColorAsState(
+        targetValue = if (isSelectedInPane) MaterialTheme.colorScheme.surfaceContainerLow else backgroundColor,
+        animationSpec = tween(durationMillis = 220),
+        label = "selectedCardColor"
+    )
 
     Surface(
         modifier = modifier
@@ -212,7 +239,13 @@ fun TitlesCard(
             .wrapContentHeight()
             .padding(vertical = 4.dp)
             .onGloballyPositioned { coordinates ->
-                collapsedBounds = coordinates.boundsInWindow()
+                val bounds = coordinates.boundsInWindow()
+                collapsedBounds = bounds
+                onBoundsChanged(bounds)
+            }
+            .graphicsLayer {
+                scaleX = selectedScale
+                scaleY = selectedScale
             }
             .alpha(if (showPopup && isPopupReady) 0f else 1f)
             .clickable(
@@ -220,7 +253,10 @@ fun TitlesCard(
                 indication = null
             ) { if (expandable) onToggleExpanded() },
         shape = Shapes.large,
-        color = backgroundColor,
+        color = animatedCardColor,
+        border = if (isSelectedInPane) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.35f))
+        } else null,
         shadowElevation = 0.dp
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -340,7 +376,6 @@ private fun HeroExpansionContent(
     onMediaItemBoundsChanged: (Int, Rect) -> Unit,
     onMediaContainerBoundsChanged: (Rect) -> Unit
 ) {
-    val context = LocalContext.current
     val density = LocalDensity.current
     val verticalMarginDp = 50.dp
     val horizontalMarginDp = 10.dp
@@ -350,20 +385,11 @@ private fun HeroExpansionContent(
 
     BackHandler(enabled = clickedImageIndex == null) { onDismissRequest() }
 
-    val displayMetrics = context.resources.displayMetrics
-    val screenWidthPx = displayMetrics.widthPixels.toFloat()
-    val screenHeightPx = displayMetrics.heightPixels.toFloat()
-    val maxAvailableWidth = screenWidthPx - (horizontalMarginPx * 2)
-    val maxAvailableHeight = screenHeightPx - (verticalMarginPx * 2)
-    val maxAvailableHeightDp = with(density) { maxAvailableHeight.toDp() }
-    val targetWidthDp = with(density) { maxAvailableWidth.toDp() }
-
-    var contentHeight by remember { mutableStateOf<Float?>(null) }
     val scrimAlpha = clampedProgress * 0.6f
     val contentAlpha = ((clampedProgress - 0.2f) / 0.8f).coerceIn(0f, 1f)
     val containerColor = MaterialTheme.colorScheme.surface
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.scrim.copy(alpha = scrimAlpha))
@@ -373,6 +399,15 @@ private fun HeroExpansionContent(
                 enabled = true
             ) { onDismissRequest() }
     ) {
+        val screenWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val screenHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val maxAvailableWidth = (screenWidthPx - (horizontalMarginPx * 2)).coerceAtLeast(1f)
+        val maxAvailableHeight = (screenHeightPx - (verticalMarginPx * 2)).coerceAtLeast(1f)
+        val maxAvailableHeightDp = with(density) { maxAvailableHeight.toDp() }
+        val targetWidthDp = with(density) { maxAvailableWidth.toDp() }
+
+        var contentHeight by remember(title.id, maxAvailableWidth) { mutableStateOf<Float?>(null) }
+
         if (contentHeight == null) {
             Box(
                 modifier = Modifier
@@ -621,9 +656,10 @@ private fun PullToSwitchIndicator(text: String, progress: Float, modifier: Modif
     }
 }
 
+@OptIn(ExperimentalCoilApi::class)
 @SuppressLint("ConfigurationScreenWidthHeight", "AutoboxingStateCreation")
 @Composable
-private fun ExpandedCardContent(
+internal fun ExpandedCardContent(
     title: Title,
     titleSorting: TitleSorting,
     sources: List<SourceMessages>?,
@@ -653,17 +689,19 @@ private fun ExpandedCardContent(
     clickedImageIndex: Int?,
     onImageClicked: (Int) -> Unit,
     onMediaItemBoundsChanged: (Int, Rect) -> Unit,
-    onMediaContainerBoundsChanged: (Rect) -> Unit
+    onMediaContainerBoundsChanged: (Rect) -> Unit,
+    wrapContentHeight: Boolean = false,
+    allowCollapseOnHeaderClick: Boolean = true,
+    animateContentEntrance: Boolean = true,
+    surfaceColor: Color = MaterialTheme.colorScheme.surface
 ) {
-    val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val config = LocalConfiguration.current
     val handler = LocalUriHandler.current
     val haptics = LocalHapticFeedback.current
 
-    val shouldAnimate = remember(isRead) { !isRead }
+    val shouldAnimate = remember(isRead, animateContentEntrance) { animateContentEntrance && !isRead }
 
     val dropdownTransitionState = remember { MutableTransitionState(false) }
     var buttonBounds by remember { mutableStateOf<IntRect?>(null) }
@@ -787,7 +825,9 @@ private fun ExpandedCardContent(
 
                     if (switchId != null) {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCollapse()
+                        if (allowCollapseOnHeaderClick) {
+                            onCollapse()
+                        }
                         onSwitchStoryline(switchId)
                     }
 
@@ -811,7 +851,7 @@ private fun ExpandedCardContent(
     val boldTitle = if (sanitizeCopiedText) "" else "**"
     val copiedText =
         "${boldTitle}${title.title}${boldTitle}\n\n${summary}\n\n${stringResource(R.string.titles_card_source)}: ${stringResource(R.string.app_name)}, ${title.sources}"
-    fun copyText() { clipboardManager.setText(AnnotatedString(copiedText)) }
+    fun copyText() { copyTextToClipboard(context, copiedText) }
     fun shareText() {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -843,20 +883,28 @@ private fun ExpandedCardContent(
     }
     LaunchedEffect(pagerState.targetPage) { rememberPage(pagerState.targetPage) }
 
-    Column(modifier = Modifier
-        .fillMaxWidth()
-        .heightIn(max = maxHeight)
-        .wrapContentHeight()) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxHeight)
+            .wrapContentHeight()
+    ) {
+        val headerClickModifier = if (allowCollapseOnHeaderClick) {
+            Modifier.clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onCollapse() }
+        } else {
+            Modifier
+        }
+
         Surface(
             shape = Shapes.large,
             color = Color.Transparent,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(Shapes.large)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) { onCollapse() }
+                .then(headerClickModifier)
                 .drawBehind {
                     if (!shouldAnimateHeader) drawRect(headerEndColor)
                     else {
@@ -874,86 +922,62 @@ private fun ExpandedCardContent(
                     }
                 }
         ) {
-            Surface(
-                shape = Shapes.large,
-                color = Color.Transparent,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(Shapes.large)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { onCollapse() }
-                    .drawBehind {
-                        if (!shouldAnimateHeader) drawRect(headerEndColor)
-                        else {
-                            drawRect(headerStartColor)
-                            if (expansionProgress > 0f) {
-                                drawRect(
-                                    color = headerEndColor,
-                                    topLeft = Offset.Zero,
-                                    size = Size(
-                                        width = size.width * expansionProgress,
-                                        height = size.height
-                                    )
-                                )
-                            }
-                        }
-                    }
-            ) {
-                var realBadgeHeightPx by remember { mutableFloatStateOf(0f) }
+            val snippetWidthDp = with(density) { collapsedBounds.width.toDp() }
+            val currentHeaderWidthDp = with(density) {
+                (collapsedBounds.width + (targetWidth.toPx() - collapsedBounds.width) * expansionProgress).toDp()
+            }
 
-                val snippetWidthDp = with(density) { collapsedBounds.width.toDp() }
-                val currentHeaderWidthDp = with(density) {
-                    (collapsedBounds.width + (targetWidth.toPx() - collapsedBounds.width) * expansionProgress).toDp()
+            Column {
+                Box(modifier = Modifier.width(currentHeaderWidthDp)) {
+                    TitlesHeaderContent(
+                        title = title,
+                        titleSorting = titleSorting,
+                        noTime = false,
+                        isRead = isRead,
+                        onClicked = {},
+                        clickableEnabled = false,
+                        expansionFraction = expansionProgress,
+                        originalNoTime = originalNoTime
+                    )
                 }
 
-                Column {
-                    Box(modifier = Modifier.width(currentHeaderWidthDp)) {
-                        TitlesHeaderContent(
-                            title = title,
-                            titleSorting = titleSorting,
-                            noTime = false,
-                            isRead = isRead,
-                            onClicked = {},
-                            clickableEnabled = false,
-                            expansionFraction = expansionProgress,
-                            originalNoTime = originalNoTime
-                        )
-                    }
-
-                    val timeBadgeOffsetPx = if (originalNoTime) -realBadgeHeightPx * (1f - expansionProgress) else 0f
-
-                    if (showSnippet) {
-                        val snippetAlpha = (1f - expansionProgress * 2.5f).coerceIn(0f, 1f)
-                        if (snippetAlpha > 0f) {
-                            Box(modifier = Modifier.width(snippetWidthDp)) {
-                                SnippetText(
-                                    text = title.summary,
-                                    modifier = Modifier.graphicsLayer {
-                                        alpha = snippetAlpha * if (isRead) 0.6f else 1f
-                                        translationY = timeBadgeOffsetPx - (10.dp.toPx() * expansionProgress)
-                                    }
-                                )
-                            }
+                if (showSnippet) {
+                    val snippetAlpha = (1f - expansionProgress * 2.5f).coerceIn(0f, 1f)
+                    if (snippetAlpha > 0f) {
+                        Box(modifier = Modifier.width(snippetWidthDp)) {
+                            SnippetText(
+                                text = title.summary,
+                                modifier = Modifier.graphicsLayer {
+                                    alpha = snippetAlpha * if (isRead) 0.6f else 1f
+                                    translationY = -(10.dp.toPx() * expansionProgress)
+                                }
+                            )
                         }
                     }
                 }
             }
         }
 
-        Box(modifier = Modifier
-            .fillMaxWidth()
-            .weight(1f, fill = false)
-            .clipToBounds()
+        var page0HeightPx by remember(title.id, wrapContentHeight) { mutableIntStateOf(0) }
+        var scrollViewportBounds by remember { mutableStateOf<Rect?>(null) }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .clipToBounds()
+                .onGloballyPositioned { coordinates ->
+                    scrollViewportBounds = coordinates.boundsInWindow()
+                }
         ) {
             HorizontalPager(
                 state = pagerState,
+                beyondViewportPageCount = if (wrapContentHeight) 1 else 0,
                 userScrollEnabled = sources?.isNotEmpty() ?: false,
                 verticalAlignment = Alignment.Top,
                 modifier = Modifier
                     .requiredWidth(targetWidth)
-                    .fillMaxHeight()
+                    .then(if (wrapContentHeight) Modifier.wrapContentHeight() else Modifier.fillMaxHeight())
                     .graphicsLayer {
                         alpha = contentAlpha
                         translationX = nudgeOffset.value
@@ -964,6 +988,11 @@ private fun ExpandedCardContent(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onSizeChanged { size ->
+                                    if (wrapContentHeight && size.height > 0 && page0HeightPx != size.height) {
+                                        page0HeightPx = size.height
+                                    }
+                                }
                                 .nestedScroll(nestedScrollConnection)
                         ) {
                             if (topRelatedId != null && pullOffset > 0f) {
@@ -1027,10 +1056,18 @@ private fun ExpandedCardContent(
                                 }
 
                                 Box(modifier = Modifier.fillMaxWidth()) {
-                                    MarkdownText(
-                                        markdown = title.summary.trim(),
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.2.sp, lineHeight = 22.2.sp, color = MaterialTheme.colorScheme.onSurface)
-                                    )
+                                    val textColor = MaterialTheme.colorScheme.onSurface
+                                    androidx.compose.runtime.key(title.id, textColor) {
+                                        MarkdownText(
+                                            markdown = title.summary.trim(),
+                                            modifier = Modifier.fillMaxWidth(),
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontSize = 14.2.sp,
+                                                lineHeight = 22.2.sp,
+                                                color = textColor
+                                            )
+                                        )
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .matchParentSize()
@@ -1052,14 +1089,16 @@ private fun ExpandedCardContent(
                                 }
 
                                 if (dynamicMediaUrls == null) {
-                                    Spacer(modifier = Modifier.height(16.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(150.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        CircularProgressIndicator()
+                                    if (!wrapContentHeight) {
+                                        Spacer(modifier = Modifier.height(16.dp))
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(150.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CircularProgressIndicator()
+                                        }
                                     }
                                 } else if (dynamicMediaUrls.isNotEmpty()) {
                                     Spacer(modifier = Modifier.height(16.dp))
@@ -1088,10 +1127,13 @@ private fun ExpandedCardContent(
                                             var retryCount by remember(mediaUrl) { mutableStateOf(0) }
                                             var lastRetryTime by remember(mediaUrl) { mutableStateOf(0L) }
                                             var isLoadError by remember(mediaUrl) { mutableStateOf(false) }
+                                            var mediaCoordinates by remember(pageIndex, mediaUrl) { mutableStateOf<LayoutCoordinates?>(null) }
+                                            var isMediaVisibleEnough by remember(pageIndex, mediaUrl) { mutableStateOf(true) }
 
                                             val imageRequest = remember(mediaUrl, retryCount, isVideo) {
                                                 ImageRequest.Builder(context)
                                                     .data(mediaUrl)
+                                                    .precision(coil.size.Precision.EXACT)
                                                     .apply {
                                                         if (isVideo) {
                                                             fetcherFactory(VideoThumbnailFetcher.Factory())
@@ -1131,10 +1173,26 @@ private fun ExpandedCardContent(
                                                     .fillMaxSize()
                                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                                     .onGloballyPositioned { coordinates ->
-                                                        onMediaItemBoundsChanged(pageIndex, coordinates.boundsInWindow())
+                                                        mediaCoordinates = coordinates
+                                                        val visibleBounds = coordinates.boundsInWindow()
+                                                        onMediaItemBoundsChanged(pageIndex, visibleBounds)
+                                                        isMediaVisibleEnough = isMediaVisibleFractionAtLeast(
+                                                            coordinates = coordinates,
+                                                            viewportBounds = scrollViewportBounds,
+                                                            bottomOcclusionPx = with(density) { bottomPanelHeight.toPx() }
+                                                        )
                                                     }
-                                                    .clickable(enabled = !isImageFullOpened && (!isLoadError || isVideo)) {
-                                                        onImageClicked(pageIndex)
+                                                    .clickable(
+                                                        enabled = !isImageFullOpened && (!isLoadError || isVideo) && isMediaVisibleEnough
+                                                    ) {
+                                                        val canOpen = isMediaVisibleFractionAtLeast(
+                                                            coordinates = mediaCoordinates,
+                                                            viewportBounds = scrollViewportBounds,
+                                                            bottomOcclusionPx = with(density) { bottomPanelHeight.toPx() }
+                                                        )
+                                                        if (canOpen) {
+                                                            onImageClicked(pageIndex)
+                                                        }
                                                     },
                                                 contentAlignment = Alignment.Center
                                             ) {
@@ -1219,6 +1277,12 @@ private fun ExpandedCardContent(
                                         (collapsedBounds.top + maxHeight.toPx())
                                     }
 
+                                    val keywordBgColor = if (surfaceColor == MaterialTheme.colorScheme.surfaceContainerLow) {
+                                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerLow
+                                    }
+
                                     FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1232,7 +1296,8 @@ private fun ExpandedCardContent(
                                                 maxVisibleYPx = maxVisibleYPx,
                                                 onBanTheme = onBanTheme,
                                                 haptics = haptics,
-                                                shouldAnimate = shouldAnimate
+                                                shouldAnimate = shouldAnimate,
+                                                backgroundColor = keywordBgColor
                                             )
                                         }
                                     }
@@ -1274,50 +1339,76 @@ private fun ExpandedCardContent(
                         }
                     }
                     1 -> {
-                        if (sources == null) {
-                            Column(modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text(text = title.sources, modifier = Modifier
+                        val page1Modifier = if (wrapContentHeight) {
+                            if (page0HeightPx > 0) {
+                                Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp), fontWeight = FontWeight.Bold)
-                                Text(text = title.ids, modifier = Modifier
+                                    .height(with(density) { page0HeightPx.toDp() })
+                            } else if (pagerState.currentPage == 0) {
+                                Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp))
-                                Spacer(modifier = Modifier.height(bottomPanelHeight + 4.dp))
+                                    .height(0.dp)
+                            } else {
+                                Modifier.fillMaxWidth()
                             }
                         } else {
-                            val allMessages = remember(sources) { sources.flatMap { it.messages } }
-                            val minLength = remember(allMessages) { allMessages.minOfOrNull { it.originalText.length } ?: 0 }
-                            val maxLength = remember(allMessages) { allMessages.maxOfOrNull { it.originalText.length } ?: 1 }
-                            val headerColor = MaterialTheme.colorScheme.secondaryContainer
-                            LazyVerticalGrid(modifier = Modifier
-                                .padding(horizontal = 8.dp)
-                                .fillMaxWidth(), columns = GridCells.Fixed(1)) {
-                                sources.forEach { pack ->
-                                    val source = pack.source
-                                    val state = pack.state
-                                    val messages = pack.messages
-                                    val sourceName = if (source != null) source.currentName ?: source.originalName else "null"
-                                    customHeader(
-                                        text = sourceName,
-                                        isExpanded = state,
-                                        onHeaderClick = { changeSourceState(title.id, sourceName) },
-                                        onTextClick = { if (source != null) handler.openUri(source.websiteUrl) },
-                                        fontSize = 16.sp,
-                                        buttonsColor = headerColor,
-                                        modifier = Modifier.height(55.dp)
+                            Modifier.fillMaxWidth()
+                        }
+                        Box(modifier = page1Modifier) {
+                            if (sources == null) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                ) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = title.sources,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        fontWeight = FontWeight.Bold
                                     )
-                                    item(key = "${title.id}_$source") {
-                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = title.ids,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(bottomPanelHeight + 4.dp))
+                                }
+                            } else {
+                                val allMessages = remember(sources) { sources.flatMap { it.messages } }
+                                val minLength = remember(allMessages) { allMessages.minOfOrNull { it.originalText.length } ?: 0 }
+                                val maxLength = remember(allMessages) { allMessages.maxOfOrNull { it.originalText.length } ?: 1 }
+                                val headerColor = MaterialTheme.colorScheme.secondaryContainer
+                                if (wrapContentHeight) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(horizontal = 8.dp)
+                                    ) {
+                                        sources.forEach { pack ->
+                                            val source = pack.source
+                                            val state = pack.state
+                                            val messages = pack.messages
+                                            val sourceName = if (source != null) source.currentName ?: source.originalName else "null"
+                                            CustomHeaderContent(
+                                                text = sourceName,
+                                                isExpanded = state,
+                                                onHeaderClick = { changeSourceState(title.id, sourceName) },
+                                                onTextClick = { if (source != null) safeOpenExternalUrl(handler, source.websiteUrl) },
+                                                fontSize = 16.sp,
+                                                buttonsColor = headerColor,
+                                                showBackground = false,
+                                                modifier = Modifier.height(55.dp)
+                                            )
                                             ExpandableContainer(visible = state) {
                                                 Box(modifier = Modifier.padding(start = 16.dp, bottom = 16.dp)) {
                                                     FlowRow(
                                                         modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.spacedBy(
-                                                            8.dp
-                                                        ),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                                         maxItemsInEachRow = 5
                                                     ) {
@@ -1336,9 +1427,9 @@ private fun ExpandedCardContent(
                                                             CustomTextButton(
                                                                 inputs = TextButtonInputs(
                                                                     getFormattedTimeUnix(item.time),
-                                                                    { handler.openUri(item.link) }),
+                                                                    { safeOpenExternalUrl(handler, item.link) }),
                                                                 horizontalPadding = padding,
-                                                                defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha=0.9f),
+                                                                defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f),
                                                                 shape = Shapes.large
                                                             )
                                                         }
@@ -1346,11 +1437,74 @@ private fun ExpandedCardContent(
                                                 }
                                             }
                                         }
+                                        Spacer(
+                                            modifier = Modifier
+                                                .height(bottomPanelHeight + 4.dp)
+                                                .fillMaxWidth()
+                                        )
+                                    }
+                                } else {
+                                    LazyVerticalGrid(modifier = Modifier
+                                        .padding(horizontal = 8.dp)
+                                        .fillMaxWidth(), columns = GridCells.Fixed(1)) {
+                                        sources.forEach { pack ->
+                                            val source = pack.source
+                                            val state = pack.state
+                                            val messages = pack.messages
+                                            val sourceName = if (source != null) source.currentName ?: source.originalName else "null"
+                                            customHeader(
+                                                text = sourceName,
+                                                isExpanded = state,
+                                                onHeaderClick = { changeSourceState(title.id, sourceName) },
+                                                onTextClick = { if (source != null) safeOpenExternalUrl(handler, source.websiteUrl) },
+                                                fontSize = 16.sp,
+                                                buttonsColor = headerColor,
+                                                modifier = Modifier.height(55.dp)
+                                            )
+                                            item(key = "${title.id}_$source") {
+                                                Column(modifier = Modifier.fillMaxWidth()) {
+                                                    ExpandableContainer(visible = state) {
+                                                        Box(modifier = Modifier.padding(start = 16.dp, bottom = 16.dp)) {
+                                                            FlowRow(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.spacedBy(
+                                                                    8.dp
+                                                                ),
+                                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                                                maxItemsInEachRow = 5
+                                                            ) {
+                                                                messages.forEach { item ->
+                                                                    val padding = remember(
+                                                                        item.originalText.length,
+                                                                        minLength,
+                                                                        maxLength
+                                                                    ) {
+                                                                        if (maxLength == minLength) 12.dp + (48.dp * (item.originalText.length / 200f).coerceIn(
+                                                                            0f,
+                                                                            1f
+                                                                        ))
+                                                                        else 12.dp + (48.dp * ((item.originalText.length - minLength).toFloat() / (maxLength - minLength)))
+                                                                    }
+                                                                    CustomTextButton(
+                                                                        inputs = TextButtonInputs(
+                                                                            getFormattedTimeUnix(item.time),
+                                                                            { safeOpenExternalUrl(handler, item.link) }),
+                                                                        horizontalPadding = padding,
+                                                                        defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha=0.9f),
+                                                                        shape = Shapes.large
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        item(span = { GridItemSpan(maxLineSpan) }) { Spacer(modifier = Modifier
+                                            .height(bottomPanelHeight - 8.dp)
+                                            .fillMaxWidth()) }
                                     }
                                 }
-                                item(span = { GridItemSpan(maxLineSpan) }) { Spacer(modifier = Modifier
-                                    .height(bottomPanelHeight - 8.dp)
-                                    .fillMaxWidth()) }
                             }
                         }
                     }
@@ -1365,8 +1519,8 @@ private fun ExpandedCardContent(
                         brush = Brush.verticalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                MaterialTheme.colorScheme.surface.copy(0.7f),
-                                MaterialTheme.colorScheme.surface
+                                surfaceColor.copy(0.7f),
+                                surfaceColor
                             )
                         )
                     )
@@ -1427,7 +1581,6 @@ private fun ExpandedCardContent(
                             transitionState = dropdownTransitionState,
                             buttons = buttons,
                             inputBounds = buttonBounds,
-                            config = config,
                             density = density,
                             onDismissRequest = { dropdownTransitionState.targetState = false },
                             arrowPosition = ArrowPosition.BottomRight,
@@ -1438,4 +1591,31 @@ private fun ExpandedCardContent(
             }
         }
     }
+}
+
+internal fun isMediaVisibleFractionAtLeast(
+    coordinates: LayoutCoordinates?,
+    viewportBounds: Rect? = null,
+    bottomOcclusionPx: Float = 0f,
+    minFraction: Float = 0.30f
+): Boolean {
+    if (coordinates == null || !coordinates.isAttached) return false
+    val fullRect = coordinates.boundsInWindow(clipBounds = false)
+    val totalArea = fullRect.width * fullRect.height
+    if (totalArea <= 0f) return false
+    var visibleRect = coordinates.boundsInWindow(clipBounds = true)
+    if (visibleRect.isEmpty) return false
+    if (viewportBounds != null && !viewportBounds.isEmpty) {
+        val clampedOcclusion = bottomOcclusionPx.coerceAtMost(viewportBounds.height * 0.25f)
+        val effectiveViewport = Rect(
+            left = viewportBounds.left,
+            top = viewportBounds.top,
+            right = viewportBounds.right,
+            bottom = (viewportBounds.bottom - clampedOcclusion).coerceAtLeast(viewportBounds.top)
+        )
+        visibleRect = visibleRect.intersect(effectiveViewport)
+    }
+    if (visibleRect.isEmpty || visibleRect.width <= 0f || visibleRect.height <= 0f) return false
+    val visibleArea = visibleRect.width * visibleRect.height
+    return (visibleArea / totalArea) >= minFraction
 }

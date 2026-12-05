@@ -47,8 +47,8 @@ object SharedHttpClient {
 
         init {
             val builder = OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
 
@@ -58,6 +58,57 @@ object SharedHttpClient {
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                     .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
                     .build()
+
+                val hubHost = MewsRepository.HUB_ADDRESS
+                    .trim()
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .substringBefore("/")
+                    .substringBefore(":")
+                val minifluxHost = MewsRepository.MINIFLUX_ADDRESS
+                    .trim()
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .substringBefore("/")
+                    .substringBefore(":")
+
+                if (request.url.scheme == "http") {
+                    val httpsRequest = request.newBuilder()
+                        .url(request.url.newBuilder().scheme("https").build())
+                        .build()
+                    val httpsResponse = try {
+                        chain.proceed(httpsRequest)
+                    } catch (_: IOException) {
+                        null
+                    }
+                    if (httpsResponse != null) {
+                        if (httpsResponse.code < 400) {
+                            return@addInterceptor httpsResponse
+                        }
+                        httpsResponse.close()
+                    }
+                    return@addInterceptor chain.proceed(request)
+                }
+
+                val isInternalHost = request.url.host.isNotBlank() &&
+                    (request.url.host.equals(hubHost, ignoreCase = true) ||
+                        request.url.host.equals(minifluxHost, ignoreCase = true))
+
+                if (request.url.scheme == "https" && isInternalHost) {
+                    try {
+                        val response = chain.proceed(request)
+                        if (response.code < 500) {
+                            return@addInterceptor response
+                        }
+                        response.close()
+                    } catch (_: IOException) {
+                    }
+                    val httpRequest = request.newBuilder()
+                        .url(request.url.newBuilder().scheme("http").build())
+                        .build()
+                    return@addInterceptor chain.proceed(httpRequest)
+                }
+
                 chain.proceed(request)
             }
 

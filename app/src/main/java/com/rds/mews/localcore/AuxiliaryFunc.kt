@@ -4,21 +4,24 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlarmManager
+import android.content.ClipData
+import android.content.ClipboardManager as AndroidClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.collection.IntList
 import androidx.collection.intListOf
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.unit.IntRect
-import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -354,17 +357,17 @@ fun requestNotificationPermission(activity: Activity) {
     }
 }
 
-fun getScreenQuadrant(config: Configuration, elementBounds: IntRect): ScreenQuadrant {
-    val screenWidthPx = config.screenWidthDp.dp.value * config.densityDpi / 160f
-    val screenHeightPx = config.screenHeightDp.dp.value * config.densityDpi / 160f
+fun getScreenQuadrant(containerSize: androidx.compose.ui.unit.IntSize, elementBounds: IntRect): ScreenQuadrant {
+    val screenWidthPx = containerSize.width.toFloat()
+    val screenHeightPx = containerSize.height.toFloat()
 
     val centerX = elementBounds.center.x
     val centerY = elementBounds.center.y
 
     return when {
-        centerX < screenWidthPx / 2 && centerY < screenHeightPx / 2 -> ScreenQuadrant.TopLeft
-        centerX >= screenWidthPx / 2 && centerY < screenHeightPx / 2 -> ScreenQuadrant.TopRight
-        centerX < screenWidthPx / 2 && centerY >= screenHeightPx / 2 -> ScreenQuadrant.BottomLeft
+        centerX < screenWidthPx / 2f && centerY < screenHeightPx / 2f -> ScreenQuadrant.TopLeft
+        centerX >= screenWidthPx / 2f && centerY < screenHeightPx / 2f -> ScreenQuadrant.TopRight
+        centerX < screenWidthPx / 2f && centerY >= screenHeightPx / 2f -> ScreenQuadrant.BottomLeft
         else -> ScreenQuadrant.BottomRight
     }
 }
@@ -425,4 +428,29 @@ fun rebuildSourceLink(strLink: String): String {
             rawLink
         }
     }
+}
+
+fun safeOpenExternalUrl(uriHandler: UriHandler, rawUrl: String?) {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isEmpty()) return
+    val scheme = runCatching { trimmed.toUri().scheme?.lowercase() }.getOrNull()
+    if (scheme !in setOf("http", "https", "tg")) return
+    runCatching {
+        uriHandler.openUri(trimmed)
+    }
+}
+
+fun copyTextToClipboard(context: Context, text: String, label: String = "Mews") {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? AndroidClipboardManager
+        ?: return
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+fun Context.findActivityOrNull(): Activity? {
+    var current = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
 }

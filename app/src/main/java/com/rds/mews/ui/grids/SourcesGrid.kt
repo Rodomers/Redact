@@ -1,57 +1,67 @@
 package com.rds.mews.ui.grids
 
-import com.rds.mews.ui.custom_elements.bottom_sheet.AddSourceBottomSheet
-import com.rds.mews.ui.custom_elements.bottom_sheet.CustomErrorBottomSheet
-import com.rds.mews.ui.custom_elements.bottom_sheet.EditSourceBottomSheet
 import android.content.Context
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.rds.mews.localcore.SourcesGroupState
 import com.rds.mews.R
 import com.rds.mews.localcore.RSS
 import com.rds.mews.localcore.SourceType
+import com.rds.mews.localcore.SourcesGroupState
 import com.rds.mews.localcore.TextButtonInputs
 import com.rds.mews.localcore.getFormattedTimeUnix
+import com.rds.mews.localcore.safeOpenExternalUrl
 import com.rds.mews.localcore.sourcesTypeInterpreter
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
 import com.rds.mews.ui.custom_elements.ExpandableContainer
-import com.rds.mews.ui.custom_elements.SourcesCard
 import com.rds.mews.ui.custom_elements.SourcesAddCard
+import com.rds.mews.ui.custom_elements.SourcesCard
 import com.rds.mews.ui.custom_elements.SourcesCardExpansionOverlay
+import com.rds.mews.ui.custom_elements.bottom_sheet.AddSourceBottomSheet
+import com.rds.mews.ui.custom_elements.bottom_sheet.CustomErrorBottomSheet
+import com.rds.mews.ui.custom_elements.bottom_sheet.EditSourceBottomSheet
 import com.rds.mews.ui.custom_elements.customHeader
 import com.rds.mews.ui.custom_elements.image_viewer.RootViewOverlay
 import com.rds.mews.viewmodels.SourcesViewModel
 import kotlinx.coroutines.launch
-
 
 @Composable
 fun SourcesScreen(
@@ -63,7 +73,6 @@ fun SourcesScreen(
 ) {
     val groupedTitles by viewModel.groupedSources.collectAsStateWithLifecycle()
     val groupStates by viewModel.groupStates.collectAsStateWithLifecycle()
-    val expandedCards by viewModel.expandedSourcesIds.collectAsStateWithLifecycle()
     val newSourcesPermitted by viewModel.newSourcesPermitted.collectAsStateWithLifecycle()
     val delSource by viewModel.delSource.collectAsStateWithLifecycle()
     val changedSource by viewModel.changedSource.collectAsStateWithLifecycle()
@@ -81,7 +90,6 @@ fun SourcesScreen(
         gridState = gridState,
         groupedItems = groupedTitles,
         groupStates = groupStates,
-        expandedCards = expandedCards,
         modifier = modifier,
         onSourceAdd = onAddSource,
         onSourceDelete = viewModel::deleteSource,
@@ -100,7 +108,6 @@ fun SourcesScreen(
         bottomSpacer = bottomSpacer,
         setSourceNameBuffer = viewModel::setSourceNameBuffer,
         setRssLinkBuffer = viewModel::setRssLinkBuffer,
-        onCardExpanded = viewModel::setCardExpanded,
         resetErrCount = viewModel::resetErrCount,
         setInBurst = viewModel::setInBurst,
         setShowMedia = viewModel::setShowMedia
@@ -113,7 +120,6 @@ fun SourcesGrid(
     gridState: LazyGridState,
     groupedItems: Map<SourceType, List<RSS>>,
     groupStates: List<SourcesGroupState>,
-    expandedCards: Set<Long>,
     modifier: Modifier,
     onSourceAdd: (String, String) -> Unit,
     onSourceDelete: (Long) -> Unit,
@@ -132,12 +138,12 @@ fun SourcesGrid(
     bottomSpacer: Dp,
     setSourceNameBuffer: (String) -> Unit,
     setRssLinkBuffer: (String) -> Unit,
-    onCardExpanded: (Long) -> Unit,
     resetErrCount: (Long) -> Unit,
     setInBurst: (Long, Boolean) -> Unit,
     setShowMedia: (Long, Boolean) -> Unit
 ) {
     val handler = LocalUriHandler.current
+    val adaptiveInfo = LocalAdaptiveLayoutInfo.current
 
     val verticalArrangement by remember { mutableStateOf(8.dp) }
 
@@ -173,10 +179,7 @@ fun SourcesGrid(
             cancelBtnText = stringResource(R.string.cancel),
             confBtnText = stringResource(R.string.delsource_btntext),
             onConfirm = {
-                scope.launch {
-                    onSourceDelete(deletedSource.id)
-                    setDelSource(null)
-                }
+                onSourceDelete(deletedSource.id)
             },
             scope = scope,
             sheetState = bottomSheetState
@@ -187,13 +190,13 @@ fun SourcesGrid(
             sourceNameValue = sourceNameBuffer,
             onSourceNameChange = setSourceNameBuffer,
             originalSourceName = changedSource.originalName,
-            onConfirm = { scope.launch {
-                onSourceChange(changedSource.id, sourceNameBuffer.ifBlank { changedSource.originalName })
-            } },
+            onConfirm = {
+                scope.launch {
+                    onSourceChange(changedSource.id, sourceNameBuffer.ifBlank { changedSource.originalName })
+                }
+            },
             onLinkClick = {
-                try {
-                    handler.openUri(changedSource.websiteUrl)
-                } catch (_: Exception) {}
+                safeOpenExternalUrl(handler, changedSource.websiteUrl)
             },
             onDismissRequest = {
                 setChangeSource(null)
@@ -205,26 +208,72 @@ fun SourcesGrid(
     }
 
     var expandedBounds by remember { mutableStateOf<Rect?>(null) }
-    var selectedRssId by remember { mutableStateOf<Long?>(null) }
+    var selectedRssId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(adaptiveInfo.widthClass, adaptiveInfo.leftHandedMode) {
+        expandedBounds = null
+        selectedRssId = null
+    }
 
     val selectedRss = remember(groupedItems, selectedRssId) {
         if (selectedRssId == null) null
-        else groupedItems.values.flatten().find { it.id == selectedRssId }
+        else groupedItems.values.asSequence().flatten().firstOrNull { it.id == selectedRssId }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    val density = LocalDensity.current
+    val targetCardsBias = if (adaptiveInfo.leftHandedMode) -1f else 1f
+    val cardsBias by animateFloatAsState(
+        targetValue = targetCardsBias,
+        animationSpec = spring(
+            dampingRatio = 0.92f,
+            stiffness = 260f
+        ),
+        label = "SourcesCardsHorizontalBias"
+    )
+    val horizontalPadding = if (adaptiveInfo.isWideScreen) 16.dp else 10.dp
+    val cardSpacing = 16.dp
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val hingeBounds = adaptiveInfo.verticalHingeBounds
+        val innerFullWidth = (maxWidth - horizontalPadding * 2).coerceAtLeast(155.dp)
+        val targetCardsAreaMaxWidth = if (adaptiveInfo.isWideScreen && hingeBounds != null) {
+            val activeHalfWidth = if (adaptiveInfo.leftHandedMode) {
+                with(density) { (hingeBounds.left - adaptiveInfo.containerWindowLeftPx).toDp() }
+            } else {
+                maxWidth - with(density) { (hingeBounds.right - adaptiveInfo.containerWindowLeftPx).toDp() }
+            }
+            (activeHalfWidth - horizontalPadding).coerceAtLeast(155.dp)
+        } else {
+            innerFullWidth
+        }
+        val animatedCardsAreaMaxWidth by animateDpAsState(
+            targetValue = targetCardsAreaMaxWidth,
+            animationSpec = spring(
+                dampingRatio = 0.88f,
+                stiffness = 340f
+            ),
+            label = "SourcesCardsAreaWidth"
+        )
+
+        val columnsCount = ((animatedCardsAreaMaxWidth + cardSpacing) / (155.dp + cardSpacing)).toInt().coerceAtLeast(1)
+        val cardWidth = ((animatedCardsAreaMaxWidth - cardSpacing * (columnsCount - 1)) / columnsCount).coerceAtLeast(140.dp)
+        val cardsAlignment = if (adaptiveInfo.leftHandedMode) {
+            Alignment.Start
+        } else {
+            Alignment.End
+        }
+
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(1),
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp)
+                .fillMaxSize()
+                .padding(horizontal = horizontalPadding)
                 .then(
                     if (selectedRssId != null && expandedBounds != null) {
                         Modifier.blur(radius = 16.dp)
                     } else Modifier
                 ),
-            contentPadding = WindowInsets.statusBars.asPaddingValues(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(top = 56.dp),
             state = gridState
         ) {
             if (groupedItems.isEmpty()) {
@@ -244,27 +293,44 @@ fun SourcesGrid(
                     modifier = Modifier.padding(bottom = 6.dp)
                 )
 
-                items(
-                    items = itemsForSource,
-                    key = { it.id }
-                ) { item ->
+                item(
+                    key = "sources_group_${source.name}",
+                    span = { GridItemSpan(maxLineSpan) }
+                ) {
                     ExpandableContainer(
                         visible = isExpanded
                     ) {
-                        Box(modifier = Modifier.padding(bottom = verticalArrangement * 2)) {
-                            SourcesCard(
-                                rss = item,
-                                avatarUrl = item.avatarUrl,
-                                timeText = when (item.lastUpdated) {
-                                    in listOf(0L, null) -> "-"
-                                    else -> getFormattedTimeUnix(item.lastUpdated ?: 0L)
-                                },
-                                isExpanded = selectedRssId == item.id,
-                                onClick = { bounds ->
-                                    expandedBounds = bounds
-                                    selectedRssId = item.id
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = verticalArrangement * 2),
+                            contentAlignment = BiasAlignment(horizontalBias = cardsBias, verticalBias = 0f)
+                        ) {
+                            FlowRow(
+                                modifier = Modifier.widthIn(max = animatedCardsAreaMaxWidth),
+                                horizontalArrangement = Arrangement.spacedBy(cardSpacing, alignment = cardsAlignment),
+                                verticalArrangement = Arrangement.spacedBy(cardSpacing)
+                            ) {
+                                itemsForSource.forEach { item ->
+                                    key(item.id) {
+                                        Box(modifier = Modifier.width(cardWidth)) {
+                                            SourcesCard(
+                                                rss = item,
+                                                avatarUrl = item.avatarUrl,
+                                                timeText = when (item.lastUpdated) {
+                                                    in listOf(0L, null) -> "-"
+                                                    else -> getFormattedTimeUnix(item.lastUpdated ?: 0L)
+                                                },
+                                                isExpanded = selectedRssId == item.id && expandedBounds != null,
+                                                onClick = { bounds ->
+                                                    expandedBounds = bounds
+                                                    selectedRssId = item.id
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -274,8 +340,25 @@ fun SourcesGrid(
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Spacer(modifier = Modifier.height(8.dp))
                 }
-                item {
-                    SourcesAddCard({ setShowAddDialog(true) }, transitionState = showAddDialog)
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    val addCardBias by animateFloatAsState(
+                        targetValue = if (adaptiveInfo.leftHandedMode) -1f else 1f,
+                        animationSpec = spring(
+                            dampingRatio = 0.92f,
+                            stiffness = 260f
+                        ),
+                        label = "AddCardHorizontalBias"
+                    )
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = BiasAlignment(horizontalBias = addCardBias, verticalBias = 0f)
+                    ) {
+                        Box(
+                            modifier = Modifier.width(cardWidth)
+                        ) {
+                            SourcesAddCard({ setShowAddDialog(true) }, transitionState = showAddDialog)
+                        }
+                    }
                 }
             }
 

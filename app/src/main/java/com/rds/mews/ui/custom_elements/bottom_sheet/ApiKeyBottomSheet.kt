@@ -123,7 +123,7 @@ fun ApiKeyBottomSheet(
         sheetState = sheetState,
         scope = scope,
         stickyHeaderText = headerText
-    ) { _ ->
+    ) { closeSheet ->
         listOf(
             {
                 HorizontalPager(
@@ -258,13 +258,22 @@ fun ApiKeyBottomSheet(
                     horizontalArrangement = Arrangement.End
                 ) {
                     CustomTextButton(
-                        inputs = cancelBtnInputs
+                        inputs = TextButtonInputs(
+                            text = cancelBtnInputs.text,
+                            action = { closeSheet() }
+                        )
                     )
 
                     Spacer(modifier = Modifier.width(8.dp))
 
                     CustomTextButton(
-                        inputs = confirmBtnInputs,
+                        inputs = TextButtonInputs(
+                            text = confirmBtnInputs.text,
+                            action = {
+                                confirmBtnInputs.action()
+                                closeSheet()
+                            }
+                        ),
                         shape = Shapes.large,
                         defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
                         enabled = canConfirm && !isDeleteAnimationRunning

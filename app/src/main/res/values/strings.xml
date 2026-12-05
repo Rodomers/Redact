@@ -46,6 +46,11 @@
     <string name="settings_chapter_titles">Titles</string>
     <string name="settings_chapter_llm">LLM</string>
     <string name="settings_chapter_additional">Additional</string>
+    <string name="settings_chapter_data_storage">Data and storage</string>
+    <string name="settings_image_cache_size">Image cache</string>
+    <string name="settings_video_cache_size">Video cache</string>
+    <string name="settings_video_thumb_cache_size">Video previews cache</string>
+    <string name="cache_size_mb">%d MB</string>
     <string name="settings_chapter_sources">Sources</string>
     <string name="settings_system_theme">System</string>
     <string name="settings_light_theme">Light</string>
@@ -56,6 +61,7 @@
     <string name="settings_color_scheme">Color scheme</string>
     <string name="settings_app_themes">App theme</string>
     <string name="settings_compact_tab">Compact tab</string>
+    <string name="settings_left_handed_mode">Left-handed mode</string>
     <string name="settings_endure_time">Inner timestamps</string>
     <string name="settings_show_snippets">Show snippets</string>
     <string name="settings_do_not_block_sources">Do not block sources</string>

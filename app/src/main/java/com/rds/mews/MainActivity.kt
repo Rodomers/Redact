@@ -6,30 +6,42 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Box
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rds.mews.localcore.isNotificationPermissionGranted
 import com.rds.mews.localcore.isScheduleExactAlarm
 import com.rds.mews.repositories.MewsRepository
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
+import com.rds.mews.ui.adaptive.rememberAdaptiveLayoutInfo
 import com.rds.mews.ui.custom_elements.MainContentPager
 import com.rds.mews.ui.custom_elements.MyBottomBar
 import com.rds.mews.ui.custom_elements.TabScreen
@@ -43,6 +55,9 @@ import com.rds.mews.viewmodels.SourcesViewModelFactory
 import com.rds.mews.viewmodels.TitlesScrollEvent
 import com.rds.mews.viewmodels.TitlesViewModel
 import com.rds.mews.viewmodels.TitlesViewModelFactory
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -50,7 +65,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         handleIntent(intent)
         setContent {
-            MainScreen(this)
+            MainScreen()
         }
     }
 
@@ -88,7 +103,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun MainScreen(mainActivity: MainActivity) {
+fun MainScreen() {
     val settingsViewModel: SettingsViewModel = viewModel(factory = SettingsViewModelFactory())
     val titlesViewModel: TitlesViewModel = viewModel(factory = TitlesViewModelFactory(LocalContext.current.applicationContext as Application))
     val sourcesViewModel: SourcesViewModel = viewModel(factory = SourcesViewModelFactory())
@@ -104,16 +119,35 @@ fun MainScreen(mainActivity: MainActivity) {
     MewsTheme(settingsTheme = currentTheme, appTheme = appTheme) {
         val selectedTab by MewsRepository.selectedTab.collectAsStateWithLifecycle()
         val compactTab by settingsViewModel.compactTabBar.collectAsStateWithLifecycle()
+        val leftHandedMode by settingsViewModel.leftHandedMode.collectAsStateWithLifecycle()
+        val adaptiveInfo = rememberAdaptiveLayoutInfo(leftHandedMode = leftHandedMode)
+        val latestIsWideScreen by rememberUpdatedState(adaptiveInfo.isWideScreen)
         val scope = rememberCoroutineScope()
 
-        var holdProgress by remember { mutableFloatStateOf(0f) }
-        var isHolding by remember { mutableStateOf(false) }
-
         val sourcesGridState = rememberLazyGridState()
-        val titlesGridState = rememberLazyGridState()
+        val titlesGridState = rememberLazyGridState(
+            initialFirstVisibleItemIndex = titlesViewModel.savedScrollIndex,
+            initialFirstVisibleItemScrollOffset = titlesViewModel.savedScrollOffset
+        )
         val settingsGridState = rememberLazyGridState()
 
-        val tabs = listOf(TabScreen.Sources, TabScreen.Titles, TabScreen.Settings)
+        LaunchedEffect(titlesGridState) {
+            snapshotFlow {
+                Triple(
+                    titlesGridState.layoutInfo.totalItemsCount,
+                    titlesGridState.firstVisibleItemIndex,
+                    titlesGridState.firstVisibleItemScrollOffset
+                )
+            }
+                .distinctUntilChanged()
+                .collect { (totalCount, index, offset) ->
+                    if (totalCount > 0) {
+                        titlesViewModel.saveFeedScrollPosition(index, offset)
+                    }
+                }
+        }
+
+        val tabs = remember { listOf(TabScreen.Sources, TabScreen.Titles, TabScreen.Settings) }
         val initialIndex = remember {
             val idx = tabs.indexOf(MewsRepository.selectedTab.value)
             if (idx >= 0) idx else 0
@@ -149,111 +183,166 @@ fun MainScreen(mainActivity: MainActivity) {
             }
         }
 
-        LaunchedEffect(Unit) {
+        LaunchedEffect(sourcesViewModel, sourcesGridState) {
+            val effectScope = this
+            var scrollJob: Job? = null
             sourcesViewModel.scrollEvents.collect { event ->
-                when (event) {
-                    SourcesScrollEvent.ScrollToTop -> sourcesGridState.animateScrollToItem(0)
+                scrollJob?.cancel()
+                scrollJob = effectScope.launch {
+                    when (event) {
+                        SourcesScrollEvent.ScrollToTop -> sourcesGridState.animateScrollToItem(0, 0)
+                    }
                 }
             }
         }
-        LaunchedEffect(Unit) {
+        LaunchedEffect(titlesViewModel, titlesGridState) {
+            val effectScope = this
+            var scrollJob: Job? = null
             titlesViewModel.scrollEvents.collect { event ->
-                when (event) {
-                    TitlesScrollEvent.ScrollToTop -> {
-                        if (titlesGridState.firstVisibleItemIndex == 0) {
-                            titlesViewModel.toggleTitleExpanded(null)
-                        } else {
-                            titlesGridState.animateScrollToItem(0)
-                        }
-                    }
-                    is TitlesScrollEvent.ScrollToItem -> {
-                        if (event.animated) {
-                            val targetIndex = event.id
-                            val currentIndex = titlesGridState.firstVisibleItemIndex
-                            val distance = kotlin.math.abs(targetIndex - currentIndex)
-
-                            if (distance > 10) {
-                                val preTargetIndex = if (targetIndex > currentIndex) {
-                                    targetIndex - 5
-                                } else {
-                                    targetIndex + 5
+                scrollJob?.cancel()
+                scrollJob = effectScope.launch {
+                    when (event) {
+                        TitlesScrollEvent.ScrollToTop -> {
+                            val isAtTop = titlesGridState.firstVisibleItemIndex == 0 &&
+                                titlesGridState.firstVisibleItemScrollOffset == 0
+                            if (isAtTop) {
+                                if (!latestIsWideScreen) {
+                                    titlesViewModel.toggleTitleExpanded(null)
                                 }
-                                titlesGridState.scrollToItem(preTargetIndex)
+                            } else {
+                                if (titlesGridState.firstVisibleItemIndex > 15) {
+                                    titlesGridState.scrollToItem(15)
+                                }
+                                titlesGridState.animateScrollToItem(0, 0)
                             }
+                        }
+                        is TitlesScrollEvent.ScrollToItem -> {
+                            val targetIndex = event.id.coerceAtLeast(0)
+                            if (event.animated) {
+                                val currentIndex = titlesGridState.firstVisibleItemIndex
+                                val distance = kotlin.math.abs(targetIndex - currentIndex)
 
-                            titlesGridState.animateScrollToItem(
-                                index = targetIndex,
-                                scrollOffset = -150
-                            )
-                        } else {
-                            titlesGridState.scrollToItem(event.id)
+                                if (distance > 10) {
+                                    val preTargetIndex = if (targetIndex > currentIndex) {
+                                        (targetIndex - 5).coerceAtLeast(0)
+                                    } else {
+                                        targetIndex + 5
+                                    }
+                                    titlesGridState.scrollToItem(preTargetIndex)
+                                }
+
+                                titlesGridState.animateScrollToItem(
+                                    index = targetIndex,
+                                    scrollOffset = -200
+                                )
+                            } else {
+                                titlesGridState.scrollToItem(targetIndex)
+                            }
                         }
                     }
                 }
             }
         }
-        LaunchedEffect(Unit) {
+        LaunchedEffect(settingsViewModel, settingsGridState) {
+            val effectScope = this
+            var scrollJob: Job? = null
             settingsViewModel.scrollEvents.collect { event ->
-                when (event) {
-                    SettingsScrollEvent.ScrollToTop -> settingsGridState.animateScrollToItem(0)
+                scrollJob?.cancel()
+                scrollJob = effectScope.launch {
+                    when (event) {
+                        SettingsScrollEvent.ScrollToTop -> settingsGridState.animateScrollToItem(0, 0)
+                    }
                 }
             }
         }
 
-//        val titles by MewsRepository.titles.collectAsStateWithLifecycle(emptyList())
-//        LaunchedEffect(Unit, titles.size) {
-//            if (titles.isEmpty()) return@LaunchedEffect
-//            val pinned = titles.filter { it.isPinned && it.eventTime >= System.currentTimeMillis() - 72 * 3600_000L }.sortedByDescending { it.eventTime }
-//            val summarizer = NewsSummarizer(LLMClient())
-//            pinned.forEach { pinnedTitle ->
-//                val filtered = titles.filter { it.eventTime < pinnedTitle.eventTime }
-//                println("\nPinned title: ${pinnedTitle.title}")
-//                filtered.forEach { title ->
-//                    summarizer.compareTopics(pinnedTitle.title, pinnedTitle.keywords, title.title, title.keywords)
-//                    summarizer.compareTopics(pinnedTitle.title, pinnedTitle.keywords, title.title, title.keywords, pinnedTitle.summary, title.summary)
-//                }
-//            }
-//        }
+        val targetTabBarBias = when {
+            !adaptiveInfo.isWideScreen -> 0f
+            adaptiveInfo.leftHandedMode -> -1f
+            else -> 1f
+        }
+        val tabBarBias by animateFloatAsState(
+            targetValue = targetTabBarBias,
+            animationSpec = spring(
+                dampingRatio = 0.92f,
+                stiffness = 260f
+            ),
+            label = "TabBarHorizontalBias"
+        )
+
+        val density = LocalDensity.current
+        var rootOffsetX by remember { mutableFloatStateOf(0f) }
 
         Scaffold { paddingValues ->
-            Box(modifier = Modifier.fillMaxSize()) {
-
-                MainContentPager(
-                    pagerState = pagerState,
-                    tabs = tabs,
-                    paddingValues = paddingValues,
-                    compactTab = compactTab,
-                    sourcesViewModel = sourcesViewModel,
-                    titlesViewModel = titlesViewModel,
-                    settingsViewModel = settingsViewModel,
-                    sourcesGridState = sourcesGridState,
-                    titlesGridState = titlesGridState,
-                    settingsGridState = settingsGridState,
-                    mainActivity = mainActivity,
-                    scope = scope,
-                    holdProgress = holdProgress,
-                    isHolding = isHolding,
-                )
-
-                MyBottomBar(
-                    selectedTab = selectedTab,
-                    onTabSelected = { newTab ->
-                        if (selectedTab == newTab) {
-                            when (selectedTab) {
-                                TabScreen.Sources -> sourcesViewModel.scrollToTop()
-                                TabScreen.Titles -> {
-                                    titlesViewModel.scrollToTop()
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned { rootOffsetX = it.positionInWindow().x }
+            ) {
+                val effectiveAdaptiveInfo = adaptiveInfo.copy(containerWindowLeftPx = rootOffsetX)
+                CompositionLocalProvider(LocalAdaptiveLayoutInfo provides effectiveAdaptiveInfo) {
+                    val onTabSelected = remember(selectedTab, sourcesViewModel, titlesViewModel, settingsViewModel) {
+                        { newTab: TabScreen ->
+                            if (selectedTab == newTab) {
+                                when (selectedTab) {
+                                    TabScreen.Sources -> sourcesViewModel.scrollToTop()
+                                    TabScreen.Titles -> titlesViewModel.scrollToTop()
+                                    TabScreen.Settings -> settingsViewModel.scrollToTop()
                                 }
-                                TabScreen.Settings -> settingsViewModel.scrollToTop()
+                            } else {
+                                MewsRepository.setCurrentTab(newTab)
                             }
-                        } else {
-                            MewsRepository.setCurrentTab(newTab)
                         }
-                    },
-                    compact = compactTab,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                    tooltipEvents = MewsRepository.tooltipEvents
-                )
+                    }
+
+                    val targetTabBarMaxWidth = if (effectiveAdaptiveInfo.isWideScreen) {
+                        val hingeBounds = effectiveAdaptiveInfo.verticalHingeBounds
+                        if (hingeBounds != null) {
+                            val activeHalfWidth = if (effectiveAdaptiveInfo.leftHandedMode) {
+                                with(density) { (hingeBounds.left - rootOffsetX).toDp() }
+                            } else {
+                                maxWidth - with(density) { (hingeBounds.right - rootOffsetX).toDp() }
+                            }
+                            if (activeHalfWidth > 0.dp) minOf(390.dp, activeHalfWidth) else 390.dp
+                        } else {
+                            390.dp
+                        }
+                    } else {
+                        maxWidth
+                    }
+                    val tabBarMaxWidth by animateDpAsState(
+                        targetValue = targetTabBarMaxWidth,
+                        animationSpec = spring(
+                            dampingRatio = 0.92f,
+                            stiffness = 260f
+                        ),
+                        label = "TabBarMaxWidth"
+                    )
+
+                    MainContentPager(
+                        pagerState = pagerState,
+                        tabs = tabs,
+                        paddingValues = paddingValues,
+                        compactTab = compactTab,
+                        sourcesViewModel = sourcesViewModel,
+                        titlesViewModel = titlesViewModel,
+                        settingsViewModel = settingsViewModel,
+                        sourcesGridState = sourcesGridState,
+                        titlesGridState = titlesGridState,
+                        settingsGridState = settingsGridState,
+                        scope = scope
+                    )
+
+                    MyBottomBar(
+                        selectedTab = selectedTab,
+                        onTabSelected = onTabSelected,
+                        compact = compactTab,
+                        modifier = Modifier
+                            .align(BiasAlignment(horizontalBias = tabBarBias, verticalBias = 1f))
+                            .widthIn(max = tabBarMaxWidth),
+                        tooltipEvents = MewsRepository.tooltipEvents
+                    )
+                }
             }
         }
     }

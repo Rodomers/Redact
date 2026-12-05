@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import androidx.datastore.core.Serializer
 import com.rds.mews.localcore.AppTheme
 import com.rds.mews.localcore.AutoUpdateFrequency
+import com.rds.mews.localcore.CacheSizeOption
 import com.rds.mews.localcore.DarkTheme
 import com.rds.mews.localcore.GeminiModelOption
 import com.rds.mews.localcore.HeadersNum
@@ -81,6 +82,7 @@ data class AppSettings(
 
     // UI Toggles
     val compactTabBar: Boolean = false,
+    val leftHandedMode: Boolean = false,
     val filterTopics: Boolean = false,
     val innerTimestamps: Boolean = false,
     val showSnippets: Boolean = false,
@@ -96,6 +98,10 @@ data class AppSettings(
     val useThemesPriority: Boolean = false,
     val bannedNews: Set<String> = emptySet(),
     val lastError: SavedError? = null,
+
+    val imageCacheSize: CacheSizeOption = CacheSizeOption.MB_100,
+    val videoCacheSize: CacheSizeOption = CacheSizeOption.MB_150,
+    val videoThumbCacheSize: CacheSizeOption = CacheSizeOption.MB_50,
 
     // Summarizer info
     val modelBatchInfo: Set<ModelBatchConfig> = GeminiModelOption.entries.map { entry ->

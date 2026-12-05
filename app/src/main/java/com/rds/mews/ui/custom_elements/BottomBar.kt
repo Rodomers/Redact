@@ -3,6 +3,7 @@ package com.rds.mews.ui.custom_elements
 import android.annotation.SuppressLint
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -15,7 +16,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -98,6 +98,40 @@ private data class TooltipMessage(
     val additionalInt: Int? = null,
     val additionalString: String? = null
 )
+
+private fun resolveTooltipMessage(option: TooltipOptions): TooltipMessage? = when (option) {
+    TooltipOptions.IsOnline -> TooltipMessage(R.string.tooltip_network_restored, option.duration)
+    TooltipOptions.IsOffline -> TooltipMessage(R.string.tooltip_no_network, option.duration)
+    TooltipOptions.SummaryTooltip -> TooltipMessage(R.string.summary_tooltip, option.duration)
+    TooltipOptions.BlitzTooltip -> TooltipMessage(R.string.tabscreen_tooltip_blitz, option.duration)
+    TooltipOptions.DefaultKeyTooltip -> TooltipMessage(R.string.default_api_key_tooltip, option.duration)
+    is TooltipOptions.MessageQuantity -> TooltipMessage(
+        textRes = R.plurals.message_quantity_tooltip,
+        durationMs = option.duration,
+        additionalInt = option.count
+    )
+    TooltipOptions.ServerUnavailable -> TooltipMessage(R.string.tooltip_server_unavailable, option.duration)
+    is TooltipOptions.ServerFeedLag -> TooltipMessage(
+        textRes = R.string.tooltip_server_feed_lag,
+        durationMs = option.duration,
+        additionalString = option.sourceName
+    )
+    TooltipOptions.Default -> null
+}
+
+@Composable
+private fun formatTooltipMessage(message: TooltipMessage): String = when {
+    message.additionalInt != null -> pluralStringResource(
+        id = message.textRes,
+        count = message.additionalInt,
+        message.additionalInt
+    )
+    message.additionalString != null -> stringResource(
+        id = message.textRes,
+        message.additionalString
+    )
+    else -> stringResource(id = message.textRes)
+}
 
 @SuppressLint("UseOfNonLambdaOffsetOverload")
 @Composable
@@ -187,25 +221,7 @@ fun MyBottomBar(
         var delayJob: Job? = null
 
         tooltipEvents.collect { option ->
-            val message = when (option) {
-                TooltipOptions.IsOnline -> TooltipMessage(R.string.tooltip_network_restored, option.duration)
-                TooltipOptions.IsOffline -> TooltipMessage(R.string.tooltip_no_network, option.duration)
-                TooltipOptions.SummaryTooltip -> TooltipMessage(R.string.summary_tooltip, option.duration)
-                TooltipOptions.BlitzTooltip -> TooltipMessage(R.string.tabscreen_tooltip_blitz, option.duration)
-                TooltipOptions.DefaultKeyTooltip -> TooltipMessage(R.string.default_api_key_tooltip, option.duration)
-                is TooltipOptions.MessageQuantity -> TooltipMessage(
-                    textRes = R.plurals.message_quantity_tooltip,
-                    durationMs = option.duration,
-                    additionalInt = option.count
-                )
-                TooltipOptions.ServerUnavailable -> TooltipMessage(R.string.tooltip_server_unavailable, option.duration)
-                is TooltipOptions.ServerFeedLag -> TooltipMessage(
-                    textRes = R.string.tooltip_server_feed_lag,
-                    durationMs = option.duration,
-                    additionalString = option.sourceName
-                )
-                TooltipOptions.Default -> null
-            } ?: run {
+            val message = resolveTooltipMessage(option) ?: run {
                 MewsRepository.consumeTooltip(option)
                 return@collect
             }
@@ -246,21 +262,8 @@ fun MyBottomBar(
         ) {
             val currentMessage = currentTooltipMessage
             if (currentMessage != null) {
-                val tooltipText = when {
-                    currentMessage.additionalInt != null -> pluralStringResource(
-                        id = currentMessage.textRes,
-                        count = currentMessage.additionalInt,
-                        currentMessage.additionalInt
-                    )
-                    currentMessage.additionalString != null -> stringResource(
-                        id = currentMessage.textRes,
-                        currentMessage.additionalString
-                    )
-                    else -> stringResource(id = currentMessage.textRes)
-                }
-
                 TextTooltip(
-                    text = tooltipText,
+                    text = formatTooltipMessage(currentMessage),
                     revealProgress = tooltipReveal.value,
                     backgroundColor = backgroundColor,
                     textColor = MaterialTheme.colorScheme.onSurface,
@@ -302,7 +305,7 @@ fun MyBottomBar(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .onSizeChanged { totalWidthPx = it.width.toFloat() }
+                .onSizeChanged { totalWidthPx = it.width.toFloat().coerceAtLeast(1f) }
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)

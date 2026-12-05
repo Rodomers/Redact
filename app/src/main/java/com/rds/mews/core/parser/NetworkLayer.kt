@@ -66,7 +66,9 @@ class MinifluxClient(
             }
             if (MewsRepository.HUB_ADDRESS.isNotBlank()) {
                 val encodedKey = URLEncoder.encode(MewsRepository.SERVER_KEY, "UTF-8").replace("+", "%20")
-                finalUrl = "http://${MewsRepository.HUB_ADDRESS}/telegram/channel/${username.trim()}?key=$encodedKey"
+                val hubAddr = MewsRepository.HUB_ADDRESS.trim().removeSuffix("/")
+                val schemeHub = if (hubAddr.startsWith("http://") || hubAddr.startsWith("https://")) hubAddr else "https://$hubAddr"
+                finalUrl = "$schemeHub/telegram/channel/${username.trim()}?key=$encodedKey"
             }
         }
         return finalUrl
