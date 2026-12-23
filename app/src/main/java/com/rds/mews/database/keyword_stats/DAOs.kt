@@ -60,6 +60,9 @@ interface EntityDictionaryDao {
     @Query("SELECT * FROM entity_dictionary WHERE entity_name = :entityName")
     suspend fun getEntity(entityName: String): EntityDictionaryEntity?
 
+    @Query("SELECT entity_name FROM entity_dictionary WHERE entity_name IN (:names)")
+    suspend fun getExistingEntityNames(names: List<String>): List<String>
+
     @Query("SELECT * FROM entity_dictionary WHERE category = :category")
     fun getCategoryEntities(category: String): Flow<List<EntityDictionaryEntity>>
 

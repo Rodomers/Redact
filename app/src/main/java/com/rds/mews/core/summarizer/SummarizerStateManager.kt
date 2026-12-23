@@ -34,7 +34,9 @@ data class RawTopicDto(
     val ids: List<Long>,
     val weight: Int,
     val keywords: List<String>,
-    val isBlitz: Boolean
+    val isBlitz: Boolean,
+    val fromBurst: Boolean = false,
+    val macroTag: String? = null
 )
 fun RawTopicDto.toTopics(): NewsSummarizer.Topics {
     return NewsSummarizer.Topics(
@@ -43,7 +45,9 @@ fun RawTopicDto.toTopics(): NewsSummarizer.Topics {
         ids = this.ids,
         weight = this.weight,
         keywords = this.keywords,
-        isBlitz = this.isBlitz
+        isBlitz = this.isBlitz,
+        fromBurst = this.fromBurst,
+        macroTag = this.macroTag
     )
 }
 

@@ -212,20 +212,20 @@ interface TitleDao {
 
     @Query("""
                 WITH RECURSIVE descendants(id) AS (
-                    SELECT title_id_1 
+                    SELECT title_id_2 
                     FROM title_related_map 
-                    WHERE title_id_2 = :titleId
+                    WHERE title_id_1 = :titleId
                     
-                    UNION ALL
+                    UNION
                     
-                    SELECT r.title_id_1 
+                    SELECT r.title_id_2 
                     FROM title_related_map r
-                    INNER JOIN descendants d ON r.title_id_2 = d.id
+                    INNER JOIN descendants d ON r.title_id_1 = d.id
                 )
                 SELECT t.* 
                 FROM titles t
                 INNER JOIN descendants d ON t.id = d.id
-                ORDER BY t.event_time DESC 
+                ORDER BY t.event_time DESC, t.id DESC 
                 LIMIT 1
             """)
     suspend fun getLatestChild(titleId: Long): TitleEntity?

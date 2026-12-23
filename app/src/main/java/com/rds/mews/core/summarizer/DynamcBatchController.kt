@@ -12,6 +12,7 @@ enum class BatchMode(
     val maxTokens: Int = 150000
 ) {
     RAW_ITEMS(60),
+    SMART_MERGE(60),
     BLITZ_TOPICS(20),
     BASE_TOPICS(10)
 }
@@ -21,15 +22,9 @@ class BatchController {
     private var successfulBatchesCount: Int = 0
 
     companion object {
-        private const val TARGET_TOKENS = 150000
         private const val REFERENCE_NEWS_CHAR_LENGTH = 1000
-        private const val MAX_NEWS_COUNT = 60
-        private const val MAX_BASE_TOPICS_COUNT = 10
-        private const val MAX_BLITZ_TOPICS_COUNT = 20
         private const val MAX_K = 1.5
         private const val MIN_K = 0.5
-
-
     }
 
     fun <T> buildBatches(
@@ -90,7 +85,7 @@ class BatchController {
 
             val dynamicTokenLimit = (batchMode.maxTokens * kScale * effectiveSafetyTokens).toInt()
             val multiplier = when (batchMode) {
-                BatchMode.RAW_ITEMS -> effectiveSafetyMessages
+                BatchMode.RAW_ITEMS, BatchMode.SMART_MERGE -> effectiveSafetyMessages
                 BatchMode.BLITZ_TOPICS -> effectiveSafetyBlitz
                 BatchMode.BASE_TOPICS -> effectiveSafetyTopics
             }
@@ -127,7 +122,7 @@ class BatchController {
             var updatedBlitzSafety = currentConfig.kSafeBlitz
             var updatedTopicsSafety = currentConfig.kSafeTopics
             when (batchMode) {
-                BatchMode.RAW_ITEMS -> {
+                BatchMode.RAW_ITEMS, BatchMode.SMART_MERGE -> {
                     if (!kSafeTokens) {
                         updatedMessagesSafety += additional
                     } else updatedTokensSafety += additional
@@ -161,7 +156,7 @@ class BatchController {
                 val multiplier = if (savedRatio in MIN_K..1.0) savedRatio else 0.7
 
                 when (batchMode) {
-                    BatchMode.RAW_ITEMS -> {
+                    BatchMode.RAW_ITEMS, BatchMode.SMART_MERGE -> {
                         if (!kSafeTokens) {
                             targetDecreaseMessages *= multiplier
                         } else {

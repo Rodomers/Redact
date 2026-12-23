@@ -625,14 +625,20 @@ object MewsRepository {
         setTitlesUpdate(context)
     }
 
+    private val linkMutex = Mutex()
+
     fun linkTopics(childId: Long, parentId: Long) {
         externalScope.launch(Dispatchers.IO) {
-            try {
-                val linkId = titleDao.getLatestChild(parentId)?.id ?: parentId
-                if (titleDao.getChildTitle(linkId) == null) titleDao.insertRelatedMapSafe(childId, linkId)
-                Log.d("Mews", "Успешно связали новость $childId с родителем $linkId")
-            } catch (e: Exception) {
-                Log.e("Mews", "Ошибка при связывании", e)
+            linkMutex.withLock {
+                try {
+                    val linkId = titleDao.getLatestChild(parentId)?.id ?: parentId
+                    if (childId > linkId && titleDao.getParentTitle(linkId) == null && titleDao.getChildTitle(childId) == null) {
+                        titleDao.insertRelatedMapSafe(childId, linkId)
+                        Log.d("Mews", "Успешно связали новость $childId с родителем $linkId")
+                    }
+                } catch (e: Exception) {
+                    Log.e("Mews", "Ошибка при связывании", e)
+                }
             }
         }
     }
@@ -908,7 +914,7 @@ object MewsRepository {
 
     suspend fun getRecentTitlesForStorylines(sinceMs: Long): List<TitleEntity> = withContext(Dispatchers.IO) {
         titleDao.getChildfreeTitlesFlow().first()
-            .filter { titleDao.getChildTitle(it.id) == null && it.eventTime >= sinceMs && it.status != TitleStatus.PROCESSING.statusId }
+            .filter { it.eventTime >= sinceMs && it.status != TitleStatus.PROCESSING.statusId }
     }
 
     suspend fun getTitlesCount(): Int = withContext(Dispatchers.IO) {

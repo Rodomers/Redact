@@ -63,59 +63,65 @@ class RssFetcher(
 
                     val entries = minifluxClient.getEntries(feedId, source.lastSyncTime, 500)
 
-                    if (entries.isEmpty()) {
-                        feedsNotModified++
-                        feedsProcessed++
-                        continue
-                    }
+                    var minifluxProcessed = false
+                    if (entries.isNotEmpty()) {
+                        for (entry in entries) {
+                            val parsedDate = parseIsoDate(entry.published_at)
+                            val pubTime = parsedDate ?: System.currentTimeMillis()
+                            if (parsedDate != null && parsedDate > maxPubTime) maxPubTime = parsedDate
 
-                    for (entry in entries) {
-                        val pubTime = try { isoFormat.parse(entry.published_at)?.time ?: System.currentTimeMillis() } catch (_: Exception) { System.currentTimeMillis() }
-                        if (pubTime > maxPubTime) maxPubTime = pubTime
+                            if (MewsRepository.getMessageByLink(entry.url) != null) {
+                                itemsSkipped++
+                                continue
+                            }
 
-                        if (MewsRepository.getMessageByLink(entry.url) != null) {
-                            itemsSkipped++
-                            continue
-                        }
+                            var text = entry.content.trim()
+                            val mediaUrls = LinkedHashSet<String>()
 
-                        var text = entry.content.trim()
-                        val mediaUrls = LinkedHashSet<String>()
+                            if (entry.content.isNotBlank()) {
+                                mediaUrls.addAll(MediaUrlExtractor.extractMediaFromHtml(entry.content, entry.url))
+                            }
 
-                        if (entry.content.isNotBlank()) {
-                            mediaUrls.addAll(MediaUrlExtractor.extractMediaFromHtml(entry.content, entry.url))
-                        }
+                            val needFullText = text.length < 300
+                            val needMedia = mediaUrls.isEmpty()
 
-                        val needFullText = text.length < 300
-                        val needMedia = mediaUrls.isEmpty()
-
-                        if (needFullText || needMedia) {
-                            val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), entry.url, httpClient)
-                            if (pageDetails != null) {
-                                if (needFullText && pageDetails.text.isNotBlank()) {
-                                    text = "${entry.title}\n\n${pageDetails.text}".trim()
-                                }
-                                if (needMedia && pageDetails.mediaUrls.isNotEmpty()) {
-                                    mediaUrls.addAll(pageDetails.mediaUrls)
+                            if (needFullText || needMedia) {
+                                val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), entry.url, httpClient)
+                                if (pageDetails != null) {
+                                    if (needFullText && pageDetails.text.isNotBlank()) {
+                                        text = "${entry.title}\n\n${pageDetails.text}".trim()
+                                    }
+                                    if (needMedia && pageDetails.mediaUrls.isNotEmpty()) {
+                                        mediaUrls.addAll(pageDetails.mediaUrls)
+                                    }
                                 }
                             }
+
+                            MewsRepository.addMessage(source.id, pubTime, entry.url, text, mediaUrls = mediaUrls.toList())
+                            itemsAdded++
                         }
 
-                        MewsRepository.addMessage(source.id, pubTime, entry.url, text, mediaUrls = mediaUrls.toList())
-                        itemsAdded++
-                    }
-
-                    if (maxPubTime > source.lastSyncTime) {
-                        MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                        if (maxPubTime > source.lastSyncTime) {
+                            MewsRepository.updateSourceLastSyncTime(source.id, maxPubTime)
+                        }
+                        minifluxProcessed = true
                     }
 
                     if (isTelegram) {
                         try {
-                            TelegramRssClient(enableProxy).auditAndSyncFeed(source, entries, source.lastSyncTime)
+                            val synced = TelegramRssClient(enableProxy).auditAndSyncFeed(source, entries, source.lastSyncTime)
+                            if (synced) minifluxProcessed = true
                         } catch (_: Exception) {}
                     }
 
-                    feedsProcessed++
-                    processedSuccessfully = true
+                    if (minifluxProcessed) {
+                        feedsProcessed++
+                        processedSuccessfully = true
+                    } else if (entries.isEmpty()) {
+                        feedsNotModified++
+                        feedsProcessed++
+                        processedSuccessfully = true
+                    }
 
                 } catch (minifluxException: Exception) {
                     errors.add("Miniflux недоступен для источника ${source.id} (${minifluxException.message}). Запуск локального парсинга.")
@@ -194,8 +200,9 @@ class RssFetcher(
                         val fallbackEntries = TelegramRssClient(enableProxy).buildRss(source.feedUrl, source.id, source.lastSyncTime)
                         if (fallbackEntries.isNotEmpty()) {
                             for (entry in fallbackEntries) {
-                                val pubTime = try { isoFormat.parse(entry.published_at)?.time ?: System.currentTimeMillis() } catch (_: Exception) { System.currentTimeMillis() }
-                                if (pubTime > maxPubTime) maxPubTime = pubTime
+                                val parsedDate = parseIsoDate(entry.published_at)
+                                val pubTime = parsedDate ?: System.currentTimeMillis()
+                                if (parsedDate != null && parsedDate > maxPubTime) maxPubTime = parsedDate
 
                                 if (MewsRepository.getMessageByLink(entry.url) != null) {
                                     itemsSkipped++
@@ -455,6 +462,19 @@ class RssFetcher(
             sb.append(body.trim())
         }
         return sb.toString()
+    }
+
+    private fun parseIsoDate(isoStr: String): Long? {
+        if (isoStr.isBlank()) return null
+        return try {
+            ZonedDateTime.parse(isoStr, DateTimeFormatter.ISO_OFFSET_DATE_TIME).toInstant().toEpochMilli()
+        } catch (_: Exception) {
+            try {
+                java.time.Instant.parse(isoStr).toEpochMilli()
+            } catch (_: Exception) {
+                tryParseDate(isoStr)
+            }
+        }
     }
 
     private fun tryParseDate(dateStr: String?): Long? {

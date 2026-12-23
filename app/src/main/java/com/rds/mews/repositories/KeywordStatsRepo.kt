@@ -62,6 +62,7 @@ object KeywordStatsRepository {
     private const val DECAY_LAMBDA = 0.95
     private const val DAY_IN_MS = 86_400_000.0
     private const val KNOWLEDGE_WEIGHT_CUTOFF = 0.1
+    private const val ENTITY_QUERY_CHUNK = 500
 
     fun initialize(context: Context, scope: CoroutineScope) {
         if (isInitialized) return
@@ -234,6 +235,15 @@ object KeywordStatsRepository {
 
     suspend fun isKnownEntity(word: String): Boolean {
         return entityDictionaryDao.getEntity(word) != null
+    }
+
+    suspend fun getKnownEntities(words: Collection<String>): Set<String> {
+        if (words.isEmpty()) return emptySet()
+        val result = HashSet<String>()
+        words.asSequence().distinct().chunked(ENTITY_QUERY_CHUNK).forEach { chunk ->
+            result.addAll(entityDictionaryDao.getExistingEntityNames(chunk))
+        }
+        return result
     }
 
     suspend fun countKeywords(): Long {

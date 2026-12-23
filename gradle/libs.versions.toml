@@ -1,5 +1,5 @@
 [versions]
-agp = "9.5.2"
+agp = "9.5.3"
 coilCompose = "2.7.0"
 coilGif = "2.7.0"
 coilSvg = "2.7.0"

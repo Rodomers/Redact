@@ -4,6 +4,7 @@ import com.rds.mews.core.text.TextComparator
 import com.rds.mews.database.keyword_stats.KnowledgeGraphEntity
 import com.rds.mews.database.keyword_stats.TermAliasEntity
 import com.rds.mews.repositories.KeywordStatsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -29,6 +30,8 @@ object GraphCache {
             if (!KeywordStatsRepository.ensureInitialized()) return@getOrPut setOf(key)
             try {
                 KeywordStatsRepository.getRelatedEntities(key, threshold)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 setOf(key)
             }
@@ -43,6 +46,8 @@ object GraphCache {
             if (!KeywordStatsRepository.ensureInitialized()) return@getOrPut 0.0
             try {
                 KeywordStatsRepository.getEdgeWeight(a, b)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 0.0
             }
@@ -55,6 +60,8 @@ object GraphCache {
             if (!KeywordStatsRepository.ensureInitialized()) return@getOrPut OptionalAlias(null)
             try {
                 OptionalAlias(KeywordStatsRepository.findAlias(key))
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 OptionalAlias(null)
             }

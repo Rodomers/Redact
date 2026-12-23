@@ -47,7 +47,8 @@ class NewsSummarizer(private val llm: LLMClient) {
         val status: Int = 0,
         val keywords: List<String> = emptyList(),
         val isBlitz: Boolean = false,
-        val fromBurst: Boolean = false
+        val fromBurst: Boolean = false,
+        val macroTag: String? = null
     )
 
     fun Topics.toRawTopicDto(): RawTopicDto {
@@ -57,7 +58,9 @@ class NewsSummarizer(private val llm: LLMClient) {
             ids = this.ids ?: emptyList(),
             weight = this.weight,
             keywords = this.keywords,
-            isBlitz = this.isBlitz
+            isBlitz = this.isBlitz,
+            fromBurst = this.fromBurst,
+            macroTag = this.macroTag
         )
     }
 
@@ -78,7 +81,6 @@ class NewsSummarizer(private val llm: LLMClient) {
         val topic: Topics,
         val messages: List<Message>,
         val contentPayload: String,
-        val requiresUpdateHeader: Boolean,
         val allMessagesTime: Long? = null
     )
 
@@ -88,14 +90,22 @@ class NewsSummarizer(private val llm: LLMClient) {
         val estimatedTokens: Int
     )
 
+    private data class PreMergeTopicData(
+        val index: Int,
+        val topic: Topics,
+        val earliestTime: Long?,
+        val canonicalKeywords: Set<String>,
+        val canonicalEntities: Set<String>
+    )
+
     companion object {
         const val MATCH_RATE = 0.45f
         const val DEDUP_KEYWORD_WEIGHT = 1.0
         const val DEDUP_TITLE_WEIGHT = 3.0
         const val DEDUP_SUMMARY_WEIGHT = 2.0
-        const val DEDUP_ENTITY_WEIGHT = 2.5
+        const val DEDUP_ENTITY_WEIGHT = 2.0
 
-        const val DEDUP_MIN_KW_SCORE = 0.15
+        const val DEDUP_MIN_KW_SCORE = 0.20
         const val DEDUP_MIN_KW_MATCHES = 2
         const val DEDUP_MIN_TITLE_THRESHOLD = 0.40f
 
@@ -103,10 +113,16 @@ class NewsSummarizer(private val llm: LLMClient) {
         const val DEDUP_AUTO_MATCH_KW_MID = 0.5
         const val DEDUP_AUTO_MATCH_SUMMARY_HIGH = 0.75
 
-        const val RANK_LENGTH_WEIGHT = 0.35
-        const val RANK_VOLUME_WEIGHT = 0.30
+        const val RANK_LENGTH_WEIGHT = 0.20
+        const val RANK_VOLUME_WEIGHT = 0.45
         const val RANK_LLM_WEIGHT = 0.25
-        const val RANK_BURST_WEIGHT = 2.0
+        const val RANK_BURST_SHARE = 0.10
+        const val RANK_BURST_WEIGHT = 1.5
+        private const val RANK_MSG_CHAR_CAP = 1500
+
+        private const val PRE_MERGE_MIN_KW_OVERLAP = 0.60
+        private const val PRE_MERGE_MAX_TIME_DIFF_MS = 24 * 3600_000L
+        private const val STORYLINE_MIN_SHARED_KW = 2
 
         private const val TOPIC_TOKEN_LIMIT = 6000
         private const val TOPIC_MAX_MESSAGES_LIMIT = 30
@@ -122,6 +138,8 @@ class NewsSummarizer(private val llm: LLMClient) {
     private var baseProgress = 0f
 
     private val hasBlockedContent = AtomicBoolean(false)
+    private val aliasFormsCache = ConcurrentHashMap<String, Set<String>>()
+    private val knownEntitiesCache = ConcurrentHashMap<String, Boolean>()
 
     private val appContext = MewsRepository.getAppContext()
     private val stateManager = SummarizerStateManager(appContext)
@@ -143,9 +161,9 @@ class NewsSummarizer(private val llm: LLMClient) {
         Log.i(TAG, "=== START PIPELINE ===")
         MewsRepository.setStoppedManually(false)
         hasBlockedContent.set(false)
-        val currentLanguage = try {
-            MewsRepository.currentLanguage.first() ?: "english"
-        } catch (_: Exception) { "english" }
+        aliasFormsCache.clear()
+        knownEntitiesCache.clear()
+        val currentLanguage = MewsRepository.currentLanguage.first() ?: "english"
 
         val currentState = when (val state = stateManager.readState()) {
             null -> {
@@ -169,7 +187,11 @@ class NewsSummarizer(private val llm: LLMClient) {
         Log.i(TAG, "State: ${currentState.updatingState}, isExtracting: $isExtracting, remainingIds: ${currentState.remainingMessageIds.size}, victims: ${currentState.victimMessages.size}")
 
         try {
-            val bannedWords = try { MewsRepository.bannedNewsFlow.value.joinToString("'; '").lowercase() } catch (_: Exception) { "" }
+            val bannedWordsSet = MewsRepository.bannedNewsFlow.value
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val bannedWords = bannedWordsSet.joinToString("'; '")
             var remainingIds = currentState.remainingMessageIds
 
             if (isExtracting && remainingIds.isEmpty() && currentState.victimMessages.isNotEmpty()) {
@@ -183,7 +205,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                 val msgs = MewsRepository.getUniqueMessagesList(target)
                 Log.d(TAG, "[INIT] Fetched unique messages: ${msgs.size}, target time: $target")
 
-                val processedMessageIds = try { MewsRepository.getAllUsedMessageIds(targetMs = target) } catch (_: Exception) { emptySet() }
+                val processedMessageIds = MewsRepository.getAllUsedMessageIds(targetMs = target)
                 Log.d(TAG, "[INIT] Already processed IDs in DB: ${processedMessageIds.size}")
 
                 val seenHashes = mutableSetOf<String>()
@@ -214,7 +236,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                 MewsRepository.setTooltipState(TooltipOptions.MessageQuantity(remainingIds.size))
             }
 
-            baseProgress = try { MewsRepository.updatingProgress.first() } catch(_: Exception) { 0f }
+            baseProgress = MewsRepository.updatingProgress.first()
 
             if (isExtracting) {
                 val rawMessagesUnsorted = MewsRepository.getMessages(ids = remainingIds)
@@ -236,7 +258,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                                     words1 = existing.keywords,
                                     words2 = candidate.keywords,
                                     wordSimilarityThreshold = 0.8f,
-                                    clusterMatchRate = 0.8
+                                    clusterMatchRate = 0.8,
+                                    aliasCache = aliasFormsCache
                                 )
                             }
 
@@ -252,6 +275,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                             }
                             acc
                         }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) { emptyList() }
 
                 Log.i(TAG, "[STAGE: EXTRACTION] Start execution manager for ${rawMessages.size} messages. Active Burst clusters: ${activeClusters.size}")
@@ -294,8 +319,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                     responseParser = { response, batch -> ResponseParser.parseExtractionResponse(response, batch) },
                     onBatchSuccess = { batch, remaining, parsedTopics ->
                         val remainingIdsList = remaining.map { it.id }
-                        val filtered = parsedTopics.filter { topic ->
-                            !topic.keywords.any { bannedWords.contains(it) }
+                        val filtered = if (bannedWordsSet.isEmpty()) parsedTopics else parsedTopics.filter { topic ->
+                            topic.keywords.none { it.trim().lowercase() in bannedWordsSet }
                         }
                         val rawTopicsList = filtered.map { it.toRawTopicDto() }
 
@@ -343,42 +368,91 @@ class NewsSummarizer(private val llm: LLMClient) {
                 Log.d(TAG, "[FILTERING] Total raw extracted topics: ${normalizedTopics.size}, SmartMerge filter enabled: $filterTopics")
 
                 val allRawIds = normalizedTopics.flatMap { it.ids.orEmpty() }.distinct()
-                val rawMessagesMap = try {
-                    if (allRawIds.isNotEmpty()) {
-                        MewsRepository.getMessages(ids = allRawIds)?.associateBy { it.id } ?: emptyMap()
-                    } else emptyMap()
-                } catch (_: Exception) { emptyMap() }
+                val rawMessagesMap = if (allRawIds.isNotEmpty()) {
+                    MewsRepository.getMessages(ids = allRawIds)?.associateBy { it.id } ?: emptyMap()
+                } else emptyMap()
 
                 val messageTimeMap = rawMessagesMap.mapValues { it.value.time }
 
+                val isPriorityUsed = MewsRepository.useThemesPriority.first()
+                val existingThemes = MewsRepository.themes.first()
+                val existingThemeNames = existingThemes.map { it.theme }.distinct()
+
                 coroutineScope {
-                    val mergedTopics: List<Topics> = if (filterTopics && normalizedTopics.isNotEmpty()) {
+                    val preMergedTopics = preMergeTopics(normalizedTopics, messageTimeMap)
+                    val mergeTarget = maxTopics * 2
+                    var mergedTopics: List<Topics> = if (filterTopics && preMergedTopics.isNotEmpty()) {
                         try {
-                            Log.d(TAG, "[FILTERING] Starting unified LLM smart merge on raw topics (${normalizedTopics.size})...")
-                            var result: List<Topics> = smartMergeTopics(normalizedTopics, currentLanguage, bannedWords, maxTopics)
+                            Log.d(TAG, "[FILTERING] Starting unified LLM smart merge on pre-merged topics (${preMergedTopics.size})...")
+                            var inputSize = preMergedTopics.size
+                            var result: List<Topics> = smartMergeTopics(
+                                topics = preMergedTopics,
+                                lang = currentLanguage,
+                                banned = bannedWords,
+                                maxTopics = maxTopics,
+                                requestMacroTag = isPriorityUsed,
+                                existingThemeNames = existingThemeNames
+                            )
                             var attempts = 0
-                            while (attempts < MAX_SUMMARIZATION_ATTEMPTS && result.size > maxTopics * 2) {
+                            while (attempts < MAX_SUMMARIZATION_ATTEMPTS && result.size > mergeTarget) {
+                                val nextPool = if (result.size > (inputSize * 0.75).toInt()) {
+                                    val progressiveCap = maxOf(mergeTarget, (inputSize * 0.70).toInt())
+                                    result.sortedByDescending { preliminaryTopicPriority(it) }.take(progressiveCap)
+                                } else {
+                                    result
+                                }
+                                val sortedByTime = nextPool.sortedBy { topic ->
+                                    topic.ids?.mapNotNull { messageTimeMap[it] }?.minOrNull() ?: Long.MAX_VALUE
+                                }
+                                inputSize = sortedByTime.size
                                 attempts++
-                                result = smartMergeTopics(result, currentLanguage, bannedWords, maxTopics)
+                                result = smartMergeTopics(
+                                    topics = sortedByTime,
+                                    lang = currentLanguage,
+                                    banned = bannedWords,
+                                    maxTopics = maxTopics,
+                                    requestMacroTag = isPriorityUsed,
+                                    existingThemeNames = existingThemeNames
+                                )
                             }
-                            Log.d(TAG, "[FILTERING] LLM smart merge finished. Result size: ${result.size}. Applying final time-window algorithmic merge.")
+                            if (result.size > mergeTarget) {
+                                result = result.sortedByDescending { preliminaryTopicPriority(it) }.take(mergeTarget)
+                            }
+                            Log.d(TAG, "[FILTERING] LLM smart merge finished in ${attempts + 1} pass(es). Result size: ${result.size}. Applying final time-window algorithmic merge.")
                             val finalReg = mergeInTimeWindows(
                                 topics = result,
                                 messageTimeMap = messageTimeMap,
-                                enableCrossWindowMerge = true
+                                enableCrossWindowMerge = true,
+                                matchRate = 0.50f
                             )
                             Log.d(TAG, "[FILTERING] Final merged topics size: ${finalReg.size}")
                             finalReg
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Log.w(TAG, "[FILTERING] Smart merge failed, falling back to time-window algorithmic merge", e)
-                            mergeInTimeWindows(normalizedTopics, messageTimeMap, enableCrossWindowMerge = true)
+                            mergeInTimeWindows(preMergedTopics, messageTimeMap, enableCrossWindowMerge = true)
                         }
                     } else {
                         Log.d(TAG, "[FILTERING] Filter disabled or no topics. Applying time-window algorithmic merge directly.")
-                        mergeInTimeWindows(normalizedTopics, messageTimeMap, enableCrossWindowMerge = true)
+                        mergeInTimeWindows(preMergedTopics, messageTimeMap, enableCrossWindowMerge = true)
                     }
 
-                    val scoredTopics = calculateCompositeScores(mergedTopics, rawMessagesMap)
+                    if (isPriorityUsed && mergedTopics.any { it.macroTag.isNullOrBlank() }) {
+                        mergedTopics = assignMacroTags(
+                            topics = mergedTopics,
+                            lang = currentLanguage,
+                            existingThemeNames = existingThemeNames,
+                            maxTopicsToTag = maxTopics * 3
+                        )
+                    }
+
+                    val scoredTopics = calculateCompositeScores(
+                        topics = mergedTopics,
+                        rawMessagesMap = rawMessagesMap,
+                        existingThemes = existingThemes,
+                        isPriorityUsed = isPriorityUsed
+                    )
 
                     val primaryTopics = scoredTopics.take(maxTopics).map { it.copy(isBlitz = false) }
                     val remainingTopics = scoredTopics.drop(maxTopics)
@@ -414,6 +488,10 @@ class NewsSummarizer(private val llm: LLMClient) {
                         try {
                             KnowledgeGraphManager.processTopicsAndBuildGraph(allSelectedTopics.map { it.keywords.toSet() })
                             GraphCache.clear()
+                            aliasFormsCache.clear()
+                            knownEntitiesCache.clear()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Log.e(TAG, "Process graph failed: ${e.cause}, ${e.message}", e)
                         }
@@ -438,7 +516,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                         blitzTopics = blitzRawDto
                     )
                     }
-                    baseProgress = try { MewsRepository.updatingProgress.first() } catch(_: Exception) { baseProgress }
+                    baseProgress = MewsRepository.updatingProgress.first()
                 }
             }
 
@@ -465,14 +543,12 @@ class NewsSummarizer(private val llm: LLMClient) {
 
             MewsRepository.setUpdatingState(UpdatingState.SUMMARIZING)
 
-            val preHistory = try {
-                MewsRepository.getRecentTitlesForStorylines(
-                    (stateManager.readState()?.timemark
-                        ?: System.currentTimeMillis()) - 1680 * 3600_000L
-                )
-                    .filter { it.updateTime != MewsRepository.lastTitlesUpdate.first() }
-                    .filter { it.id !in currentTopics }
-            } catch (_: Exception) { emptyList() }
+            val preHistory = MewsRepository.getRecentTitlesForStorylines(
+                (stateManager.readState()?.timemark
+                    ?: System.currentTimeMillis()) - 1680 * 3600_000L
+            )
+                .filter { it.updateTime != MewsRepository.lastTitlesUpdate.first() }
+                .filter { it.id !in currentTopics }
 
             Log.d(TAG, "[SUMMARIZATION PREP] Prehistory entries loaded: ${preHistory.size}")
 
@@ -499,6 +575,7 @@ class NewsSummarizer(private val llm: LLMClient) {
 
             val failedTopics = Collections.synchronizedList(mutableListOf<Topics>())
             val successfulNormalIds = Collections.synchronizedSet(mutableSetOf<Long>())
+            val summaryExistingThemeNames = MewsRepository.themes.first().map { it.theme }.distinct()
 
             coroutineScope {
                 val parentLinkingJobs = Collections.synchronizedList(mutableListOf<Job>())
@@ -509,9 +586,9 @@ class NewsSummarizer(private val llm: LLMClient) {
                         idExtractor = { it.topic.id },
                         textExtractor = { it.contentPayload },
                         batchMode = BatchMode.BASE_TOPICS,
-                        promptBuilder = { batch -> PromptFactory.buildSummaryPrompt(batch, currentLanguage, bannedWords, isBlitz = false) },
+                        promptBuilder = { batch -> PromptFactory.buildSummaryPrompt(batch, currentLanguage, bannedWords, isBlitz = false, existingThemeNames = summaryExistingThemeNames) },
                         responseParser = { response, batch ->
-                            ResponseParser.parseSummaryResponse(response, batch, llm, bannedWords) {
+                            ResponseParser.parseSummaryResponse(response, batch, llm, bannedWordsSet) {
                                 hasBlockedContent.set(true)
                             }
                         },
@@ -551,9 +628,9 @@ class NewsSummarizer(private val llm: LLMClient) {
                         idExtractor = { it.topic.id },
                         textExtractor = { it.contentPayload },
                         batchMode = BatchMode.BLITZ_TOPICS,
-                        promptBuilder = { batch -> PromptFactory.buildSummaryPrompt(batch, currentLanguage, bannedWords, isBlitz = true) },
+                        promptBuilder = { batch -> PromptFactory.buildSummaryPrompt(batch, currentLanguage, bannedWords, isBlitz = true, existingThemeNames = summaryExistingThemeNames) },
                         responseParser = { response, batch ->
-                            ResponseParser.parseSummaryResponse(response, batch, llm, bannedWords) {
+                            ResponseParser.parseSummaryResponse(response, batch, llm, bannedWordsSet) {
                                 hasBlockedContent.set(true)
                             }
                         },
@@ -603,9 +680,9 @@ class NewsSummarizer(private val llm: LLMClient) {
                             idExtractor = { it.topic.id },
                             textExtractor = { it.contentPayload },
                             batchMode = BatchMode.BASE_TOPICS,
-                            promptBuilder = { batch -> PromptFactory.buildSummaryPrompt(batch, currentLanguage, bannedWords, isBlitz = false) },
+                            promptBuilder = { batch -> PromptFactory.buildSummaryPrompt(batch, currentLanguage, bannedWords, isBlitz = false, existingThemeNames = summaryExistingThemeNames) },
                             responseParser = { response, batch ->
-                                ResponseParser.parseSummaryResponse(response, batch, llm, bannedWords) {
+                                ResponseParser.parseSummaryResponse(response, batch, llm, bannedWordsSet) {
                                     hasBlockedContent.set(true)
                                 }
                             },
@@ -720,17 +797,95 @@ class NewsSummarizer(private val llm: LLMClient) {
         return t.copy(id = generatedId)
     }
 
-    private fun areKeywordListsSimilar(
+    private suspend fun isKnownEntityCached(normalizedWord: String): Boolean {
+        if (normalizedWord.isEmpty()) return false
+        knownEntitiesCache[normalizedWord]?.let { return it }
+        val known = try {
+            KeywordStatsRepository.ensureInitialized() && KeywordStatsRepository.isKnownEntity(normalizedWord)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        knownEntitiesCache[normalizedWord] = known
+        return known
+    }
+
+    private suspend fun expandKeywordWithAliases(
+        word: String,
+        cache: MutableMap<String, Set<String>> = aliasFormsCache
+    ): Set<String> {
+        val normalized = word.trim().lowercase()
+        if (normalized.isEmpty()) return emptySet()
+        cache[normalized]?.let { return it }
+
+        val forms = mutableSetOf(normalized)
+        try {
+            val alias = GraphCache.findAlias(normalized)
+            val entityTarget = alias?.entityTarget?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            val keywordTarget = alias?.keywordTarget?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            val repoReady = KeywordStatsRepository.ensureInitialized()
+
+            if (entityTarget != null) {
+                forms += entityTarget
+                if (repoReady) {
+                    KeywordStatsRepository.getStringAliases(entityName = entityTarget)
+                        .forEach { forms += it.trim().lowercase() }
+                }
+            } else if (repoReady) {
+                KeywordStatsRepository.getStringAliases(entityName = normalized)
+                    .forEach { forms += it.trim().lowercase() }
+            }
+
+            if (keywordTarget != null) {
+                forms += keywordTarget
+                if (repoReady) {
+                    KeywordStatsRepository.getStringAliases(keyword = keywordTarget)
+                        .forEach { forms += it.trim().lowercase() }
+                }
+            } else if (repoReady) {
+                KeywordStatsRepository.getStringAliases(keyword = normalized)
+                    .forEach { forms += it.trim().lowercase() }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+
+        val result = forms.filterTo(mutableSetOf()) { it.isNotEmpty() }
+        cache[normalized] = result
+        return result
+    }
+
+    private suspend fun areKeywordListsSimilar(
         words1: List<String>,
         words2: List<String>,
         wordSimilarityThreshold: Float = 0.8f,
-        clusterMatchRate: Double = 0.8
+        clusterMatchRate: Double = 0.8,
+        aliasCache: MutableMap<String, Set<String>> = mutableMapOf()
     ): Boolean {
         if (words1.isEmpty() || words2.isEmpty()) return false
-        val minSize = minOf(words1.size, words2.size)
+        val (shorter, longer) = if (words1.size <= words2.size) words1 to words2 else words2 to words1
+        val minSize = shorter.size
 
-        val matches = words1.count { w1 ->
-            words2.any { w2 -> TextComparator.areSimilar(w1, w2, wordSimilarityThreshold) }
+        val longerExpanded = longer.map { word -> expandKeywordWithAliases(word, aliasCache) }
+        val usedLongerIndices = mutableSetOf<Int>()
+
+        var matches = 0
+        for (w1 in shorter) {
+            val forms1 = expandKeywordWithAliases(w1, aliasCache)
+            if (forms1.isEmpty()) continue
+            val matchIndex = longerExpanded.indices.firstOrNull { idx ->
+                idx !in usedLongerIndices && longerExpanded[idx].any { f2 ->
+                    forms1.any { f1 ->
+                        f1 == f2 || TextComparator.areSimilar(f1, f2, wordSimilarityThreshold)
+                    }
+                }
+            }
+            if (matchIndex != null) {
+                usedLongerIndices.add(matchIndex)
+                matches++
+            }
         }
 
         return (matches.toDouble() / minSize) >= clusterMatchRate
@@ -795,12 +950,14 @@ class NewsSummarizer(private val llm: LLMClient) {
             }
         }
 
-        val keywordScore = kwMatches.toDouble() / (minOf(
+        val minExpandedSize = minOf(
             expandedTopicKeywords.size,
             expandedOtherKeywords.size
-        ).coerceAtLeast(1))
+        ).coerceAtLeast(1)
+        val keywordScore = kwMatches.toDouble() / minExpandedSize
+        val effectiveMinKwMatches = minOf(minKwMatches, minExpandedSize)
 
-        if ((keywordScore < minKwScore && kwMatches < minKwMatches) || titlesThreshold < minTitleThreshold) return 0.0
+        if (keywordScore < minKwScore || kwMatches < effectiveMinKwMatches || titlesThreshold < minTitleThreshold) return 0.0
         if (titlesThreshold > autoMatchTitleHigh && keywordScore > autoMatchKwMid) return 1.0
 
         val hasSummary = !topicText.isNullOrBlank() && !otherText.isNullOrBlank()
@@ -820,22 +977,14 @@ class NewsSummarizer(private val llm: LLMClient) {
         } else 0.0
         if (summaryThreshold > autoMatchSummaryHigh && titlesThreshold >= minTitleThreshold) return 1.0
 
-        val minKwCount = minOf(expandedTopicKeywords.size, expandedOtherKeywords.size).coerceAtLeast(1)
-        val entityRatio = (kwMatches.toDouble() / minKwCount).coerceIn(0.0, 1.0)
-
-        var maxGraphEdge = 0.0
-        for (tk in expandedTopicKeywords) {
-            for (hk in expandedOtherKeywords) {
-                val weight = GraphCache.getEdgeWeight(tk, hk)
-                if (weight > maxGraphEdge) maxGraphEdge = weight
-            }
-        }
-        val entityScore = (entityRatio * 0.7 + maxGraphEdge * 0.3).coerceIn(0.0, 1.0)
+        val topicKnownEntities = topicKeywords.filter { isKnownEntityCached(it.trim().lowercase()) }
+        val otherKnownEntities = otherKeywords.filter { isKnownEntityCached(it.trim().lowercase()) }
+        val minKnownEntities = minOf(topicKnownEntities.size, otherKnownEntities.size)
 
         var realEntityMatches = 0
-        for (tk in topicKeywords) {
-            if (KeywordStatsRepository.isKnownEntity(tk)) {
-                for (hk in otherKeywords) {
+        if (minKnownEntities > 0) {
+            for (tk in topicKnownEntities) {
+                for (hk in otherKnownEntities) {
                     if (tk.equals(hk, ignoreCase = true) || TextComparator.areSimilar(tk.lowercase(), hk.lowercase(), 0.8f)) {
                         realEntityMatches++
                         break
@@ -844,11 +993,27 @@ class NewsSummarizer(private val llm: LLMClient) {
             }
         }
 
-        val entityFraction = if (kwMatches > 0) (realEntityMatches.toDouble() / kwMatches) else 0.0
-        val storylineBonus = (entityFraction * 0.50).coerceIn(0.0, 0.50)
+        var maxGraphEdge = 0.0
+        for (tk in expandedTopicKeywords) {
+            for (hk in expandedOtherKeywords) {
+                val weight = GraphCache.getEdgeWeight(tk, hk)
+                if (weight > maxGraphEdge) maxGraphEdge = weight
+            }
+        }
 
-        val totalWeight = if (hasSummary) (kwWeight + titleWeight + summaryWeight + entityWeight) else (kwWeight + titleWeight + entityWeight)
-        return ((keywordScore * kwWeight + titlesThreshold * titleWeight + summaryThreshold * summaryWeight + (entityScore + storylineBonus) * entityWeight) / totalWeight).coerceIn(0.0, 1.0)
+        val hasEntitySignal = minKnownEntities > 0 || maxGraphEdge > 0.0
+        val entityScore = if (minKnownEntities > 0) {
+            val realEntityRatio = (realEntityMatches.toDouble() / minKnownEntities).coerceIn(0.0, 1.0)
+            (realEntityRatio * 0.7 + maxGraphEdge * 0.3).coerceIn(0.0, 1.0)
+        } else {
+            maxGraphEdge.coerceIn(0.0, 1.0)
+        }
+
+        val storylineBonus = if (realEntityMatches > 2) 0.15 else 0.0
+
+        val effectiveEntityWeight = if (hasEntitySignal) entityWeight else 0.0
+        val totalWeight = kwWeight + titleWeight + (if (hasSummary) summaryWeight else 0.0) + effectiveEntityWeight
+        return ((keywordScore * kwWeight + titlesThreshold * titleWeight + summaryThreshold * summaryWeight + (entityScore + storylineBonus) * effectiveEntityWeight) / totalWeight).coerceIn(0.0, 1.0)
     }
 
     private suspend fun buildPayloads(
@@ -859,9 +1024,10 @@ class NewsSummarizer(private val llm: LLMClient) {
         maxTokens: Int = TOPIC_TOKEN_LIMIT,
         charLimit: Int = SINGLE_NEWS_CHAR_LIMIT
     ): List<SummaryPayload> = coroutineScope {
+        val macroTags = MewsRepository.themes.first().mapTo(HashSet()) { it.theme.trim().lowercase() }
         topics.map { topic ->
             async(Dispatchers.Default) {
-                buildSingleTopicPayload(topic, processedTopicsSignatures, rawMessagesList, preHistory, maxTokens, charLimit)
+                buildSingleTopicPayload(topic, processedTopicsSignatures, rawMessagesList, preHistory, maxTokens, charLimit, macroTags)
             }
         }.awaitAll().filterNotNull()
     }
@@ -872,7 +1038,8 @@ class NewsSummarizer(private val llm: LLMClient) {
         rawMessagesList: List<Message>,
         preHistory: List<TitleEntity>,
         maxTokens: Int,
-        charLimit: Int
+        charLimit: Int,
+        macroTags: Set<String>? = null
     ): SummaryPayload? {
         val isDuplicate = processedTopicsSignatures.any { (procTitle, procKeywords) ->
             compareTopics(
@@ -886,7 +1053,7 @@ class NewsSummarizer(private val llm: LLMClient) {
         if (isDuplicate) {
             Log.d(TAG, "[PAYLOAD BUILDER] Dropped topic [${topic.id}] '${topic.title}' as DUPLICATE.")
 
-            val existingInDb = try { MewsRepository.getTitleById(topic.id) } catch (_: Exception) { null }
+            val existingInDb = MewsRepository.getTitleById(topic.id)
             val isAlreadyWritten = existingInDb != null &&
                     existingInDb.summary.isNotBlank() &&
                     existingInDb.status == TitleStatus.DEFAULT.statusId
@@ -933,21 +1100,19 @@ class NewsSummarizer(private val llm: LLMClient) {
         )
 
         var contentPayload = finalPayloadMessages.joinToString("\n") { "— ${it.cleanText} (${it.source?.currentName ?: ""})" }
-        var requiresUpdate = false
 
         if (!topic.isBlitz) {
-            val bestMatchId = findBestMatch(topic, null, preHistory)
+            val bestMatchId = findBestMatch(topic, null, preHistory, macroTags = macroTags)
             if (bestMatchId != null) {
                 val matchedItem = preHistory.find { it.id == bestMatchId }
                 if (matchedItem != null) {
-                    requiresUpdate = !matchedItem.isRead
                     contentPayload = "ПРЕДЫДУЩИЙ КОНТЕКСТ СЮЖЕТА:\n${matchedItem.summary}\n\n$contentPayload"
-                    Log.d(TAG, "[PAYLOAD BUILDER] Topic [${topic.id}] '${topic.title}' matched ancestor [$bestMatchId]. Requires update: $requiresUpdate")
+                    Log.d(TAG, "[PAYLOAD BUILDER] Topic [${topic.id}] '${topic.title}' matched ancestor [$bestMatchId].")
                 }
             }
         }
 
-        return SummaryPayload(topic, finalPayloadMessages, contentPayload, requiresUpdate, allMessagesTime = allMessagesTime)
+        return SummaryPayload(topic, finalPayloadMessages, contentPayload, allMessagesTime = allMessagesTime)
     }
 
     private fun filterTopicMessages(
@@ -1091,18 +1256,14 @@ class NewsSummarizer(private val llm: LLMClient) {
                 continue
             }
 
-            var bestMatchId: Long? = null
             val newTimeVal = item.payload.allMessagesTime ?: suitableMessages.minOfOrNull { it.time } ?: extractionTime
 
             val updateJob = scope.launch(Dispatchers.IO) {
-                val existingThemes = try {
-                    MewsRepository.themes.first()
-                } catch (_: Exception) {
-                    emptyList()
-                }
+                val existingThemes = MewsRepository.themes.first()
 
-                val (canonicalTag, place) = if (!macroTag.isNullOrBlank()) {
-                    resolveCanonicalMacroTag(macroTag, existingThemes)
+                val rawMacroTag = macroTag?.takeIf { it.isNotBlank() } ?: topic.macroTag
+                val (canonicalTag, place) = if (!rawMacroTag.isNullOrBlank()) {
+                    resolveCanonicalMacroTag(rawMacroTag, existingThemes)
                 } else {
                     Pair(null, 0)
                 }
@@ -1112,14 +1273,19 @@ class NewsSummarizer(private val llm: LLMClient) {
                 }
 
                 val isPriorityUsed = MewsRepository.useThemesPriority.first()
+                val alreadyPrioritizedInScoring = isPriorityUsed && !topic.macroTag.isNullOrBlank()
 
-                val baseDampedWeight = topic.weight * 0.8
-                val priorityMultiplier = if (place > 0 && isPriorityUsed) {
-                    1.0 + (0.35 / (1.0 + 0.15 * (place - 1)))
+                val finalWeight = if (!isPriorityUsed || alreadyPrioritizedInScoring) {
+                    topic.weight.coerceIn(1, 10)
                 } else {
-                    1.0
+                    val baseDampedWeight = topic.weight * 0.8
+                    val priorityMultiplier = if (place > 0) {
+                        1.0 + (0.35 / (1.0 + 0.15 * (place - 1)))
+                    } else {
+                        1.0
+                    }
+                    (baseDampedWeight * priorityMultiplier).roundToInt().coerceIn(1, 10)
                 }
-                val finalWeight = (baseDampedWeight * priorityMultiplier).roundToInt().coerceIn(1, 10)
 
                 MewsRepository.updateTitle(
                     id = topic.id,
@@ -1141,7 +1307,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                     val filteredHistory = preHistory.filter { historyItem ->
                         historyItem.id != topic.id && !(historyItem.eventTime > newTimeVal || (historyItem.eventTime == newTimeVal && historyItem.id >= topic.id))
                     }
-                    bestMatchId = findBestMatch(topic, summary, filteredHistory)
+                    val bestMatchId = findBestMatch(topic, summary, filteredHistory)
 
                     val parentTopic = preHistory.find { it.id == bestMatchId }
 
@@ -1157,63 +1323,12 @@ class NewsSummarizer(private val llm: LLMClient) {
         return jobs
     }
 
-    private fun deduplicateBlitzTopicMessages(
-        topic: Topics,
-        rawMessages: List<Message>
-    ): Topics {
-        val ids = topic.ids ?: return topic
-        if (ids.size <= 5) return topic
-
-        val topicMessages = rawMessages.filter { it.id in ids }
-        if (topicMessages.size <= 5) return topic.copy(ids = topicMessages.map { it.id })
-
-        var currentThreshold = 0.85f
-        val minThreshold = 0.40f
-        val step = 0.05f
-
-        val activeMessages = topicMessages.toMutableList()
-
-        while (activeMessages.size > 5 && currentThreshold >= minThreshold) {
-            var i = 0
-            while (i < activeMessages.size && activeMessages.size > 5) {
-                var j = i + 1
-                while (j < activeMessages.size && activeMessages.size > 5) {
-                    val isSimilar = TextComparator.areSimilar(
-                        activeMessages[i].cleanText,
-                        activeMessages[j].cleanText,
-                        currentThreshold
-                    )
-                    if (isSimilar) {
-                        if (activeMessages[i].cleanText.length >= activeMessages[j].cleanText.length) {
-                            activeMessages.removeAt(j)
-                        } else {
-                            activeMessages.removeAt(i)
-                            i--
-                            break
-                        }
-                    } else {
-                        j++
-                    }
-                }
-                i++
-            }
-            currentThreshold -= step
-        }
-
-        val finalIds = activeMessages
-            .sortedByDescending { it.cleanText.length }
-            .take(5)
-            .map { it.id }
-
-        Log.d(TAG, "[BLITZ DEDUP] Topic '${topic.title}' reduced messages from ${topicMessages.size} to ${finalIds.size}")
-        return topic.copy(ids = finalIds)
-    }
-
     private suspend fun mergeInTimeWindows(
         topics: List<Topics>,
         messageTimeMap: Map<Long, Long>,
         windowMs: Long = 6 * 3600_000L,
-        enableCrossWindowMerge: Boolean = true
+        enableCrossWindowMerge: Boolean = true,
+        matchRate: Float = MATCH_RATE
     ): List<Topics> = coroutineScope {
         if (topics.size <= 1) return@coroutineScope topics
 
@@ -1224,14 +1339,14 @@ class NewsSummarizer(private val llm: LLMClient) {
 
         if (partitioned.size <= 1) {
             val merged = mutableListOf<Topics>()
-            mergeIntoGlobal(topics, merged)
+            mergeIntoGlobal(topics, merged, matchRate)
             return@coroutineScope merged
         }
 
         val windowDeferreds = partitioned.map { (_, windowTopics) ->
             async(Dispatchers.Default) {
                 val localMerged = mutableListOf<Topics>()
-                mergeIntoGlobal(windowTopics, localMerged)
+                mergeIntoGlobal(windowTopics, localMerged, matchRate)
                 localMerged
             }
         }
@@ -1244,17 +1359,371 @@ class NewsSummarizer(private val llm: LLMClient) {
         }
 
         val finalMerged = mutableListOf<Topics>()
-        mergeIntoGlobal(windowMerged, finalMerged)
+        mergeIntoGlobal(windowMerged, finalMerged, matchRate)
         finalMerged
+    }
+
+    private suspend fun preMergeTopics(
+        topics: List<Topics>,
+        messageTimeMap: Map<Long, Long>
+    ): List<Topics> = coroutineScope {
+        if (topics.size <= 1) return@coroutineScope topics
+
+        val sortedWithTime = topics
+            .map { topic ->
+                val earliest = topic.ids?.mapNotNull { messageTimeMap[it] }?.minOrNull()
+                topic to earliest
+            }
+            .sortedBy { it.second ?: Long.MAX_VALUE }
+
+        val uniqueKeywords = sortedWithTime
+            .flatMap { (topic, _) -> topic.keywords }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        val canonicalMap = ConcurrentHashMap<String, String>(uniqueKeywords.size)
+        if (uniqueKeywords.isNotEmpty()) {
+            val aliasChunkSize = (uniqueKeywords.size / 8).coerceAtLeast(32)
+            uniqueKeywords.chunked(aliasChunkSize).map { chunk ->
+                async(Dispatchers.IO) {
+                    for (kw in chunk) {
+                        val alias = GraphCache.findAlias(kw)
+                        val canonical = (alias?.entityTarget ?: alias?.keywordTarget ?: kw)
+                            .trim()
+                            .lowercase()
+                            .ifEmpty { kw }
+                        canonicalMap[kw] = canonical
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val allCandidateNames = (uniqueKeywords + canonicalMap.values).distinct()
+        val knownEntities: Set<String> = withContext(Dispatchers.IO) {
+            try {
+                if (allCandidateNames.isNotEmpty() && KeywordStatsRepository.ensureInitialized()) {
+                    KeywordStatsRepository.getKnownEntities(allCandidateNames)
+                } else emptySet()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptySet()
+            }
+        }
+
+        for (name in allCandidateNames) {
+            knownEntitiesCache[name] = name in knownEntities
+        }
+
+        val prepChunkSize = (sortedWithTime.size / 8).coerceAtLeast(16)
+        val prepared = sortedWithTime
+            .mapIndexed { idx, pair -> idx to pair }
+            .chunked(prepChunkSize)
+            .map { chunk ->
+                async(Dispatchers.Default) {
+                    chunk.map { (idx, pair) ->
+                        val (topic, earliest) = pair
+                        val canonKws = LinkedHashSet<String>()
+                        val canonEntities = HashSet<String>()
+                        for (rawKw in topic.keywords) {
+                            val norm = rawKw.trim().lowercase()
+                            if (norm.isEmpty()) continue
+                            val canon = canonicalMap[norm] ?: norm
+                            canonKws.add(canon)
+                            if (canon in knownEntities || norm in knownEntities) {
+                                canonEntities.add(canon)
+                            }
+                        }
+                        PreMergeTopicData(
+                            index = idx,
+                            topic = topic,
+                            earliestTime = earliest,
+                            canonicalKeywords = canonKws,
+                            canonicalEntities = canonEntities
+                        )
+                    }
+                }
+            }
+            .awaitAll()
+            .flatten()
+
+        val entityToTopics = HashMap<String, MutableList<Int>>()
+        for (item in prepared) {
+            for (entity in item.canonicalEntities) {
+                entityToTopics.getOrPut(entity) { mutableListOf() }.add(item.index)
+            }
+        }
+
+        val visited = BooleanArray(prepared.size)
+        val result = ArrayList<Topics>(prepared.size)
+
+        for (i in prepared.indices) {
+            if (visited[i]) continue
+            visited[i] = true
+            val anchor = prepared[i]
+
+            if (anchor.canonicalEntities.isEmpty() || anchor.canonicalKeywords.isEmpty()) {
+                result.add(anchor.topic)
+                continue
+            }
+
+            val candidateIndices = HashSet<Int>()
+            for (entity in anchor.canonicalEntities) {
+                val bucket = entityToTopics[entity] ?: continue
+                for (candIdx in bucket) {
+                    if (candIdx > i && !visited[candIdx]) {
+                        candidateIndices.add(candIdx)
+                    }
+                }
+            }
+
+            if (candidateIndices.isEmpty()) {
+                result.add(anchor.topic)
+                continue
+            }
+
+            val group = mutableListOf(anchor.topic)
+            val sortedCandidates = candidateIndices.sorted()
+
+            for (candIdx in sortedCandidates) {
+                if (visited[candIdx]) continue
+                val cand = prepared[candIdx]
+
+                if (anchor.earliestTime != null && cand.earliestTime != null) {
+                    if (kotlin.math.abs(cand.earliestTime - anchor.earliestTime) > PRE_MERGE_MAX_TIME_DIFF_MS) {
+                        continue
+                    }
+                }
+
+                val minSize = minOf(anchor.canonicalKeywords.size, cand.canonicalKeywords.size)
+                if (minSize == 0) continue
+
+                val shared = anchor.canonicalKeywords.count { it in cand.canonicalKeywords }
+                val hasEnoughShared = shared >= 2 || (anchor.canonicalKeywords.size == 1 && cand.canonicalKeywords.size == 1 && shared == 1)
+                if (!hasEnoughShared) continue
+
+                if ((shared.toDouble() / minSize) >= PRE_MERGE_MIN_KW_OVERLAP) {
+                    visited[candIdx] = true
+                    group.add(cand.topic)
+                }
+            }
+
+            if (group.size == 1) {
+                result.add(anchor.topic)
+            } else {
+                val mergedIds = group.flatMap { it.ids.orEmpty() }.distinct()
+                val primary = group.maxByOrNull { it.ids?.size ?: 0 } ?: anchor.topic
+                val mergedKeywords = ArrayList<String>(8)
+                val seenCanon = HashSet<String>()
+                for (kw in anchor.topic.keywords + primary.keywords) {
+                    val norm = kw.trim().lowercase()
+                    if (norm.isEmpty()) continue
+                    val canon = canonicalMap[norm] ?: norm
+                    if (seenCanon.add(canon)) {
+                        mergedKeywords.add(kw)
+                        if (mergedKeywords.size >= 8) break
+                    }
+                }
+                result.add(
+                    primary.copy(
+                        ids = mergedIds,
+                        weight = group.maxOf { it.weight }.coerceIn(1, 10),
+                        keywords = mergedKeywords,
+                        isBlitz = group.all { it.isBlitz },
+                        fromBurst = group.any { it.fromBurst },
+
+                        macroTag = selectDominantMacroTag(group)
+                    )
+                )
+            }
+        }
+
+        Log.d(TAG, "[PRE-MERGE] Reduced ${topics.size} raw topics to ${result.size}")
+        result
+    }
+
+    private fun isBurstMessageRelevantToTopic(
+        message: Message,
+        topicKeywordForms: List<Set<String>>,
+        topicTitleTokens: Set<String>
+    ): Boolean {
+        if (topicKeywordForms.size < 2) return false
+        val checkText = message.cleanText.take(SINGLE_NEWS_CHAR_LIMIT)
+        if (checkText.isBlank()) return false
+
+        val lowerText = checkText.lowercase()
+        val msgTokens = TextComparator.tokenize(checkText)
+        if (msgTokens.isEmpty()) return false
+
+        val matchedKeywords = topicKeywordForms.count { forms ->
+            forms.any { form ->
+                if (' ' in form) {
+                    lowerText.contains(form)
+                } else {
+                    form in msgTokens || (form.length >= 4 && msgTokens.any { mt ->
+                        val minLen = minOf(mt.length, form.length)
+                        val maxLen = maxOf(mt.length, form.length)
+                        minLen >= 4 && (maxLen - minLen).toDouble() / maxLen <= 0.25 &&
+                            mt.regionMatches(0, form, 0, 3) &&
+                            TextComparator.areSimilar(mt, form, 0.8f)
+                    })
+                }
+            }
+        }
+        val requiredKwMatches = maxOf(
+            2,
+            kotlin.math.ceil(topicKeywordForms.size * 0.6).toInt()
+        ).coerceAtMost(topicKeywordForms.size)
+
+        if (matchedKeywords < requiredKwMatches) return false
+
+        if (topicTitleTokens.isNotEmpty()) {
+            val matchedTitleTokens = topicTitleTokens.count { token ->
+                token in msgTokens || msgTokens.any { mt ->
+                    val minLen = minOf(mt.length, token.length)
+                    val maxLen = maxOf(mt.length, token.length)
+                    minLen >= 4 && (maxLen - minLen).toDouble() / maxLen <= 0.25 &&
+                        mt.regionMatches(0, token, 0, 3) &&
+                        TextComparator.areSimilar(mt, token, 0.8f)
+                }
+            }
+            val requiredTitleMatches = maxOf(1, kotlin.math.ceil(topicTitleTokens.size * 0.35).toInt())
+            if (matchedTitleTokens < requiredTitleMatches) return false
+        }
+
+        return true
+    }
+
+    private fun preliminaryTopicPriority(topic: Topics): Double {
+        val wLlm = topic.weight.coerceIn(1, 10).toDouble()
+        val n = (topic.ids?.size ?: 1).coerceAtLeast(1).toDouble()
+        val sVol = kotlin.math.min(10.0, 1.0 + 9.0 * (kotlin.math.ln(n) / kotlin.math.ln(15.0)).coerceAtLeast(0.0))
+        val burstBonus = if (topic.fromBurst) 1.5 else 0.0
+        return (wLlm * 0.45) + (sVol * 0.55) + burstBonus
+    }
+
+    private fun selectDominantMacroTag(sources: List<Topics>): String? {
+        data class TagCluster(
+            val representativeNorm: String,
+            var topicCount: Int = 0,
+            var messageCount: Int = 0,
+            val variants: MutableMap<String, Int> = mutableMapOf()
+        )
+
+        val clusters = mutableListOf<TagCluster>()
+        for (source in sources) {
+            val rawTag = source.macroTag?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val normTag = rawTag.lowercase()
+            val msgCount = (source.ids?.size ?: 1).coerceAtLeast(1)
+
+            val existing = clusters.find { cluster ->
+                cluster.representativeNorm == normTag ||
+                    TextComparator.areSimilar(cluster.representativeNorm, normTag, 0.8f)
+            }
+            if (existing != null) {
+                existing.topicCount++
+                existing.messageCount += msgCount
+                existing.variants[rawTag] = (existing.variants[rawTag] ?: 0) + 1
+            } else {
+                clusters.add(
+                    TagCluster(
+                        representativeNorm = normTag,
+                        topicCount = 1,
+                        messageCount = msgCount,
+                        variants = mutableMapOf(rawTag to 1)
+                    )
+                )
+            }
+        }
+
+        val winner = clusters.maxWithOrNull(
+            compareBy<TagCluster> { it.topicCount }.thenBy { it.messageCount }
+        ) ?: return null
+
+        return winner.variants.entries
+            .maxWithOrNull(compareBy<Map.Entry<String, Int>> { it.value }.thenByDescending { it.key.length })
+            ?.key
+    }
+
+    private suspend fun assignMacroTags(
+        topics: List<Topics>,
+        lang: String,
+        existingThemeNames: List<String>,
+        maxTopicsToTag: Int
+    ): List<Topics> {
+        if (topics.isEmpty()) return topics
+
+        val untaggedIndices = topics.indices
+            .filter { topics[it].macroTag.isNullOrBlank() }
+            .sortedByDescending { preliminaryTopicPriority(topics[it]) }
+            .take(maxTopicsToTag)
+
+        if (untaggedIndices.isEmpty()) return topics
+
+        Log.d(TAG, "[MACRO TAGGER] Assigning macro tags to ${untaggedIndices.size} candidate topics...")
+        val taggedMap = ConcurrentHashMap<Int, String>()
+        val workItems = untaggedIndices.map { origIdx -> origIdx to topics[origIdx] }
+
+        try {
+            executionManager.execute<Pair<Int, Topics>, Map<Int, String>>(
+                items = workItems,
+                idExtractor = { it.first },
+                textExtractor = { it.second.title + " " + it.second.keywords.joinToString(" ") },
+                batchMode = BatchMode.SMART_MERGE,
+                promptBuilder = { batch ->
+                    PromptFactory.buildMacroTagsPrompt(
+                        topics = batch.map { it.second },
+                        lang = lang,
+                        existingThemeNames = existingThemeNames
+                    )
+                },
+                responseParser = { response, batch ->
+                    val (jsonArray, _) = llm.safeParseJsonArray(response)
+                    val batchMap = mutableMapOf<Int, String>()
+                    for (i in 0 until jsonArray.length()) {
+                        try {
+                            val obj = jsonArray.getJSONObject(i)
+                            val localIdx = obj.getInt("ix")
+                            val tag = obj.optString("macro_tag").trim()
+                            if (localIdx in batch.indices && tag.isNotEmpty()) {
+                                batchMap[batch[localIdx].first] = tag
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    batchMap
+                },
+                onBatchSuccess = { _, _, parsedMap ->
+                    taggedMap.putAll(parsedMap)
+                },
+                onBatchFailure = { batch, _ ->
+                    Log.w(TAG, "[MACRO TAGGER] Batch failed for ${batch.size} topics; continuing without pre-tags.")
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "[MACRO TAGGER] Failed to assign macro tags; proceeding without pre-tags.", e)
+        }
+
+        if (taggedMap.isEmpty()) return topics
+        return topics.mapIndexed { idx, topic ->
+            val newTag = taggedMap[idx]
+            if (newTag != null && topic.macroTag.isNullOrBlank()) topic.copy(macroTag = newTag) else topic
+        }
     }
 
     private suspend fun calculateCompositeScores(
         topics: List<Topics>,
-        rawMessagesMap: Map<Long, Message> = emptyMap()
+        rawMessagesMap: Map<Long, Message> = emptyMap(),
+        existingThemes: List<ThemeEntity> = emptyList(),
+        isPriorityUsed: Boolean = false
     ): List<Topics> = coroutineScope {
         if (topics.isEmpty()) return@coroutineScope emptyList()
         val burstClusters = try {
             KeywordStatsRepository.getBurstClusters()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) { emptyList() }
 
         val ln15 = kotlin.math.ln(15.0)
@@ -1263,25 +1732,47 @@ class NewsSummarizer(private val llm: LLMClient) {
         val rawScoredTopics = topics.map { topic ->
             async(Dispatchers.Default) {
                 val matchingClusters = burstClusters.filter { cluster ->
-                    isClusterMatchingTopic(cluster.keywords, topic.keywords)
+                    isClusterMatchingTopic(cluster.keywords, topic.keywords, aliasFormsCache)
                 }
 
                 val peakZ = matchingClusters.maxOfOrNull { it.peakZScore } ?: 0.0
-                val burstMessageIds = matchingClusters.flatMap { it.messageIds }.distinct()
-                val mergedIds = if (burstMessageIds.isNotEmpty()) {
-                    (topic.ids.orEmpty() + burstMessageIds).distinct()
+                val existingIds = topic.ids.orEmpty().toSet()
+                val candidateBurstIds = matchingClusters
+                    .flatMap { it.messageIds }
+                    .distinct()
+                    .filter { it !in existingIds }
+
+                val relevantBurstIds = if (candidateBurstIds.isNotEmpty() && rawMessagesMap.isNotEmpty()) {
+                    val topicKeywordForms = topic.keywords
+                        .map { expandKeywordWithAliases(it, aliasFormsCache) }
+                        .filter { it.isNotEmpty() }
+                    val topicTitleTokens = TextComparator.tokenize(topic.title)
+                        .filterTo(HashSet()) { it.length >= 3 }
+                    candidateBurstIds.filter { msgId ->
+                        val msg = rawMessagesMap[msgId] ?: return@filter false
+                        isBurstMessageRelevantToTopic(msg, topicKeywordForms, topicTitleTokens)
+                    }
+                } else {
+                    emptyList()
+                }
+
+                val mergedIds = if (relevantBurstIds.isNotEmpty()) {
+                    (topic.ids.orEmpty() + relevantBurstIds).distinct()
                 } else {
                     topic.ids
                 }
-                val updatedTopic = if (mergedIds != topic.ids) topic.copy(ids = mergedIds) else topic
+                var updatedTopic = if (mergedIds != topic.ids) topic.copy(ids = mergedIds) else topic
+
+                val topicMessages = updatedTopic.ids?.mapNotNull { rawMessagesMap[it] } ?: emptyList()
 
                 val wLlm = updatedTopic.weight.coerceIn(1, 10).toDouble()
                 val n = (updatedTopic.ids?.size ?: 1).coerceAtLeast(1).toDouble()
-                val sVol = kotlin.math.min(10.0, 1.0 + 9.0 * (kotlin.math.ln(n) / ln15).coerceAtLeast(0.0))
+                val distinctSources = topicMessages.mapNotNull { it.source?.id }.distinct().size.coerceAtLeast(1)
+                val nEff = n + 0.5 * (distinctSources - 1)
+                val sVol = kotlin.math.min(10.0, 1.0 + 9.0 * (kotlin.math.ln(nEff) / ln15).coerceAtLeast(0.0))
 
-                val topicMessages = updatedTopic.ids?.mapNotNull { rawMessagesMap[it] } ?: emptyList()
                 val totalCharCount = if (topicMessages.isNotEmpty()) {
-                    topicMessages.sumOf { it.cleanText.length }
+                    topicMessages.sumOf { minOf(it.cleanText.length, RANK_MSG_CHAR_CAP) }
                 } else {
                     (updatedTopic.ids?.size ?: 1) * 200
                 }
@@ -1291,10 +1782,27 @@ class NewsSummarizer(private val llm: LLMClient) {
 
                 val sBurst = kotlin.math.min(10.0, kotlin.math.max(0.0, peakZ) * RANK_BURST_WEIGHT)
 
-                val rawScore = (sLength * RANK_LENGTH_WEIGHT) +
+                val baseScore = (sLength * RANK_LENGTH_WEIGHT) +
                         (sVol * RANK_VOLUME_WEIGHT) +
                         (wLlm * RANK_LLM_WEIGHT) +
-                        sBurst
+                        (sBurst * RANK_BURST_SHARE)
+
+                val preMacroTag = updatedTopic.macroTag
+                val priorityMultiplier = if (isPriorityUsed && !preMacroTag.isNullOrBlank() && existingThemes.isNotEmpty()) {
+                    val (canonicalTag, place) = resolveCanonicalMacroTag(preMacroTag, existingThemes)
+                    if (canonicalTag.isNotBlank() && canonicalTag != preMacroTag) {
+                        updatedTopic = updatedTopic.copy(macroTag = canonicalTag)
+                    }
+                    if (place > 0) {
+                        1.0 + (0.35 / (1.0 + 0.15 * (place - 1)))
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+
+                val rawScore = baseScore * priorityMultiplier
                 updatedTopic to rawScore
             }
         }.awaitAll()
@@ -1309,51 +1817,45 @@ class NewsSummarizer(private val llm: LLMClient) {
             }
     }
 
-    private suspend fun isClusterMatchingTopic(clusterKeywords: List<String>, topicKeywords: List<String>): Boolean {
+    private suspend fun isClusterMatchingTopic(
+        clusterKeywords: List<String>,
+        topicKeywords: List<String>,
+        aliasCache: MutableMap<String, Set<String>> = ConcurrentHashMap()
+    ): Boolean {
         if (clusterKeywords.isEmpty() || topicKeywords.isEmpty()) return false
 
-        val topicExpanded = topicKeywords.flatMap { word ->
-            try {
-                (KeywordStatsRepository.getStringAliases(word) + word).distinct()
-            } catch (_: Throwable) {
-                listOf(word)
-            }
-        }.map { it.lowercase() }
-
-        val clusterExpanded = clusterKeywords.flatMap { word ->
-            try {
-                (KeywordStatsRepository.getStringAliases(word) + word).distinct()
-            } catch (_: Throwable) {
-                listOf(word)
-            }
-        }.map { it.lowercase() }
-
-        if (topicExpanded.any { tk -> clusterExpanded.contains(tk) }) {
-            return true
+        val topicExpanded = mutableSetOf<String>()
+        for (word in topicKeywords) {
+            topicExpanded += expandKeywordWithAliases(word, aliasCache)
         }
+        if (topicExpanded.isEmpty()) return false
 
-        for (tk in topicExpanded) {
-            for (ck in clusterExpanded) {
-                val minLen = minOf(tk.length, ck.length)
-                val maxLen = maxOf(tk.length, ck.length)
-                if (maxLen > 0 && (maxLen - minLen).toDouble() / maxLen <= 0.25) {
-                    if (TextComparator.areSimilar(ck, tk, 0.8f)) {
-                        return true
-                    }
+        val matchedCount = clusterKeywords.count { clusterWord ->
+            val clusterForms = expandKeywordWithAliases(clusterWord, aliasCache)
+            clusterForms.any { ck ->
+                ck in topicExpanded || topicExpanded.any { tk ->
+                    val minLen = minOf(tk.length, ck.length)
+                    val maxLen = maxOf(tk.length, ck.length)
+                    maxLen > 0 && (maxLen - minLen).toDouble() / maxLen <= 0.25 &&
+                        TextComparator.areSimilar(ck, tk, 0.8f)
                 }
             }
         }
 
-        return false
+        return (matchedCount.toDouble() / clusterKeywords.size) >= 0.6
     }
 
-    private suspend fun mergeIntoGlobal(newTopics: List<Topics>, globalCache: MutableList<Topics>) {
+    private suspend fun mergeIntoGlobal(
+        newTopics: List<Topics>,
+        globalCache: MutableList<Topics>,
+        matchRate: Float = MATCH_RATE
+    ) {
         Log.d(TAG, "[GLOBAL MERGE] Merging ${newTopics.size} new topics into global cache (Current size: ${globalCache.size})")
         newTopics.forEach { candidate ->
             val existingIndex = globalCache.indexOfFirst { existing ->
                 compareTopics(
                     candidate.title, candidate.keywords, existing.title, existing.keywords
-                ) >= MATCH_RATE
+                ) >= matchRate
             }
 
             if (existingIndex != -1) {
@@ -1365,69 +1867,53 @@ class NewsSummarizer(private val llm: LLMClient) {
                     if (combinedKeywords.none { TextComparator.areSimilar(it, word, 0.85f) }) combinedKeywords.add(word)
                 }
                 val fromBurst = existing.fromBurst || candidate.fromBurst
-                val multiplier = if (fromBurst) 1.5 else 1.0
+                val preservedWeight = maxOf(existing.weight, candidate.weight).coerceIn(1, 10)
+                val preservedMacroTag = selectDominantMacroTag(listOf(existing, candidate))
 
                 globalCache[existingIndex] = existing.copy(
                     ids = combinedIds,
-                    weight = (combinedIds.size * multiplier).toInt(),
+                    weight = preservedWeight,
                     keywords = combinedKeywords,
                     isBlitz = existing.isBlitz,
-                    fromBurst = fromBurst
+                    fromBurst = fromBurst,
+                    macroTag = preservedMacroTag
                 )
             } else {
-                globalCache.add(candidate.copy(weight = candidate.ids?.size ?: 1))
+                globalCache.add(candidate.copy(weight = candidate.weight.coerceIn(1, 10)))
             }
         }
         Log.d(TAG, "[GLOBAL MERGE] Merge complete. Global cache size now: ${globalCache.size}")
     }
 
-    private suspend fun smartMergeTopics(topics: List<Topics>, lang: String, banned: String, maxTopics: Int): List<Topics> {
+    private suspend fun smartMergeTopics(
+        topics: List<Topics>,
+        lang: String,
+        banned: String,
+        maxTopics: Int,
+        requestMacroTag: Boolean = false,
+        existingThemeNames: List<String> = emptyList()
+    ): List<Topics> {
         if (topics.isEmpty()) return emptyList()
 
-        Log.d(TAG, "[SMART MERGE] Starting execution manager for ${topics.size} topics...")
+        Log.d(TAG, "[SMART MERGE] Starting execution manager for ${topics.size} topics (requestMacroTag=$requestMacroTag)...")
         val mergedResults = mutableListOf<Topics>()
         val targetLimit = maxTopics * 2
+        val indexedTopics = topics.withIndex().toList()
 
-        executionManager.execute<Topics, List<Topics>>(
-            items = topics,
-            idExtractor = { it.id },
-            textExtractor = { it.title + " " + it.keywords.joinToString(" ") },
-            batchMode = BatchMode.RAW_ITEMS,
+        executionManager.execute<IndexedValue<Topics>, List<Topics>>(
+            items = indexedTopics,
+            idExtractor = { it.index },
+            textExtractor = { it.value.title + " " + it.value.keywords.joinToString(" ") },
+            batchMode = BatchMode.SMART_MERGE,
             promptBuilder = { batch ->
-                val indexedInput = batch.mapIndexed { index, t ->
-                    JSONObject().apply {
-                        put("ix", index)
-                        put("t", t.title)
-                        put("kw", t.keywords.joinToString(", "))
-                        put("w", maxOf(t.weight, t.ids?.size ?: 1))
-                        put("ob", t.fromBurst)
-                    }
-                }
-                val jsonInput = JSONArray(indexedInput).toString()
-
-                """
-                Задача: Склей полные дубликаты и выдели наиболее значимые независимые новости.
-                
-                ПРАВИЛА:
-                1. СЛИЯНИЕ ДУБЛИКАТОВ: Объединяй индексы в "src" (src: [ix1, ix2]) ТОЛЬКО если новости описывают один и тот же конкретный инцидент или прямое развитие одной ситуации.
-                2. СТРОГИЙ ЗАПРЕТ ДАЙДЖЕСТОВ: Категорически ЗАПРЕЩЕНО объединять независимые события по общей тематике, сфере или городу. Никаких сборных тем («Новости дня», «События в регионе», «Сводка происшествий»). Каждое независимое событие — строго отдельный объект.
-                3. ОТБОР И ФИЛЬТРАЦИЯ (НЕ БОЛЕЕ $targetLimit ТЕМ):
-                   - Оставляй только важные, резонансные события. Мелкий инфошум, бытовые единичные случаи и спам просто ВЫБРАСЫВАЙ (не включай в ответ).
-                   - Если независимых событий больше $targetLimit, отдавай предпочтение темам с наибольшим весом (w) и просто ОТБРАСЫВАЙ менее важные.
-                   - Запрещено сжимать или объединять независимые события между собой ради попадания в лимит.
-                   - Разрешено пересчитывать вес тем внутри пакета.
-                   - Темы с флагом ob считай приоритетными. Их вес в выводе умножай на 1.3, но максимум 10.
-                4. ОДИНОЧНЫЕ СОБЫТИЯ: Если важное событие не имеет дубликатов в списке — возвращай его отдельным объектом: "src": [ix].
-                5. ЗАПРЕЩЕННЫЕ ТЕМЫ: Если новость относится к запрещенным темам ('$banned') — удали её и не включай в итоговый список.
-                6. СТИЛЬ: Заголовки в стиле Smart Casual, точно отражающие суть конкретного инцидента.
-                
-                Ввод: [{"ix": 0, "t": "...", "kw": "...", "w": 5, "ob": "..."}]
-                Формат ответа (СТРОГО JSON массив):
-                [{"title": "Заголовок конкретного события", "src": [0, 2], "weight": 9}]
-                
-                Язык заголовков и ответа: $lang.
-                Данные: $jsonInput
-                """.trimIndent()
+                PromptFactory.buildSmartMergePrompt(
+                    topics = batch.map { it.value },
+                    targetLimit = targetLimit,
+                    lang = lang,
+                    banned = banned,
+                    requestMacroTag = requestMacroTag,
+                    existingThemeNames = existingThemeNames
+                )
             },
             responseParser = { response, batch ->
                 val (jsonArray, _) = llm.safeParseJsonArray(response)
@@ -1439,19 +1925,38 @@ class NewsSummarizer(private val llm: LLMClient) {
                         val sourcesIndices = obj.getJSONArray("src")
                         val mergedIds = mutableSetOf<Long>()
                         val mergedKeywords = mutableSetOf<String>()
+                        val sourceTopics = mutableListOf<Topics>()
+                        var mergedFromBurst = false
+                        var maxSourceWeight = 0
 
                         for (j in 0 until sourcesIndices.length()) {
                             val idx = sourcesIndices.getInt(j)
                             if (idx in batch.indices) {
-                                val t = batch[idx]
+                                val t = batch[idx].value
+                                sourceTopics.add(t)
                                 t.ids?.let { mergedIds.addAll(it) }
                                 mergedKeywords.addAll(t.keywords)
+                                if (t.fromBurst) mergedFromBurst = true
+                                if (t.weight > maxSourceWeight) maxSourceWeight = t.weight
                             }
                         }
 
                         if (mergedIds.isNotEmpty()) {
-                            val w = maxOf(obj.optInt("weight", 5), mergedIds.size)
-                            batchMerged.add(Topics(obj.getString("title"), mergedIds.toList(), w, keywords = mergedKeywords.take(8).toList(), isBlitz = false))
+                            val fallbackWeight = maxSourceWeight.takeIf { it > 0 } ?: 5
+                            val w = obj.optInt("weight", fallbackWeight).coerceIn(1, 10)
+                            val parsedMacroTag = obj.optString("macro_tag").trim().takeIf { it.isNotEmpty() }
+                                ?: selectDominantMacroTag(sourceTopics)
+                            batchMerged.add(
+                                Topics(
+                                    title = obj.getString("title"),
+                                    ids = mergedIds.toList(),
+                                    weight = w,
+                                    keywords = mergedKeywords.take(8).toList(),
+                                    isBlitz = false,
+                                    fromBurst = mergedFromBurst,
+                                    macroTag = parsedMacroTag
+                                )
+                            )
                         }
                     } catch (_: Exception) {}
                 }
@@ -1463,15 +1968,65 @@ class NewsSummarizer(private val llm: LLMClient) {
             },
             onBatchFailure = { batch, _ ->
                 Log.w(TAG, "[SMART MERGE] Batch failed (Final). Preserving ${batch.size} original topics without merging.")
-                mergedResults.addAll(batch)
+                mergedResults.addAll(batch.map { it.value })
             }
         )
 
-        return mergedResults.take(targetLimit.coerceAtLeast(50))
+        return mergedResults
     }
 
-    private suspend fun findBestMatch(topic: Topics, summaryToCompare: String?, history: List<TitleEntity>, aimedScore: Double = MATCH_RATE.toDouble()): Long? {
-        if (topic.isBlitz) return null
+    private suspend fun hasMinSharedKeywords(
+        topicExpanded: List<Set<String>>,
+        historyKeywords: List<String>,
+        minShared: Int,
+        wordSimilarityThreshold: Float = 0.8f
+    ): Boolean {
+        val historyExpanded = historyKeywords.map { expandKeywordWithAliases(it, aliasFormsCache) }
+        val usedHistoryIndices = HashSet<Int>()
+        val matchedForms = HashSet<String>()
+
+        var matches = 0
+        for (forms1 in topicExpanded) {
+            if (forms1.any { it in matchedForms }) continue
+            val matchIndex = historyExpanded.indices.firstOrNull { idx ->
+                idx !in usedHistoryIndices && historyExpanded[idx].any { f2 ->
+                    forms1.any { f1 ->
+                        f1 == f2 || TextComparator.areSimilar(f1, f2, wordSimilarityThreshold)
+                    }
+                }
+            }
+            if (matchIndex != null) {
+                usedHistoryIndices.add(matchIndex)
+                matchedForms.addAll(forms1)
+                matchedForms.addAll(historyExpanded[matchIndex])
+                matches++
+                if (matches >= minShared) return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun findBestMatch(
+        topic: Topics,
+        summaryToCompare: String?,
+        history: List<TitleEntity>,
+        aimedScore: Double = MATCH_RATE.toDouble(),
+        macroTags: Set<String>? = null
+    ): Long? {
+        if (topic.isBlitz || history.isEmpty()) return null
+
+        val excludedTags = macroTags ?: MewsRepository.themes.first().mapTo(HashSet()) { it.theme.trim().lowercase() }
+
+        val topicCleanKeywords = topic.keywords
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() && it !in excludedTags }
+            .distinct()
+        if (topicCleanKeywords.size < STORYLINE_MIN_SHARED_KW) return null
+
+        val topicExpanded = topicCleanKeywords
+            .map { expandKeywordWithAliases(it, aliasFormsCache) }
+            .filter { it.isNotEmpty() }
+        if (topicExpanded.size < STORYLINE_MIN_SHARED_KW) return null
 
         var bestMatchId: Long? = null
         var maxScore = 0.0
@@ -1479,12 +2034,20 @@ class NewsSummarizer(private val llm: LLMClient) {
         for (historyItem in history) {
             if (historyItem.isBlitz) continue
 
+            val historyCleanKeywords = historyItem.keywords
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() && it !in excludedTags }
+                .distinct()
+            if (historyCleanKeywords.size < STORYLINE_MIN_SHARED_KW) continue
+
+            if (!hasMinSharedKeywords(topicExpanded, historyCleanKeywords, STORYLINE_MIN_SHARED_KW)) continue
+
             val score = compareTopics(
                 topicTitle = topic.title,
-                topicKeywords = topic.keywords,
+                topicKeywords = topicCleanKeywords,
                 topicText = summaryToCompare,
                 otherTitle = historyItem.title,
-                otherKeywords = historyItem.keywords,
+                otherKeywords = historyCleanKeywords,
                 otherText = historyItem.summary
             )
 
@@ -1498,7 +2061,96 @@ class NewsSummarizer(private val llm: LLMClient) {
     }
 
     object PromptFactory {
-        val fullDate = getFormattedTimeUnix(System.currentTimeMillis(), fullDate = true)
+        val fullDate: String
+            get() = getFormattedTimeUnix(System.currentTimeMillis(), fullDate = true)
+
+        fun buildSmartMergePrompt(
+            topics: List<Topics>,
+            targetLimit: Int,
+            lang: String,
+            banned: String,
+            requestMacroTag: Boolean,
+            existingThemeNames: List<String>
+        ): String {
+            val indexedInput = topics.mapIndexed { localIndex, t ->
+                JSONObject().apply {
+                    put("ix", localIndex)
+                    put("t", t.title)
+                    put("kw", t.keywords.joinToString(", "))
+                    put("w", t.weight.coerceIn(1, 10))
+                    put("cnt", (t.ids?.size ?: 1).coerceAtLeast(1))
+                    put("ob", t.fromBurst)
+                }
+            }
+            val jsonInput = JSONArray(indexedInput).toString()
+            val existingThemesHint = if (existingThemeNames.isNotEmpty()) {
+                " По возможности используй подходящую краткую категорию из уже существующих (${existingThemeNames.joinToString(", ")}), избегая дублирующих формулировок («Мир» вместо «В мире»/«Мировые новости»)."
+            } else ""
+            val macroTagRule = if (requestMacroTag) {
+                "\n                7. МАКРОКАТЕГОРИЯ (macro_tag): Для каждой итоговой темы укажи ровно 1 краткую однословную верхнеуровневую категорию (Политика, Экономика, Технологии, Мир, Наука, Общество и т.д.).$existingThemesHint"
+            } else ""
+            val outputFormatExample = if (requestMacroTag) {
+                """[{"title": "Заголовок конкретного события", "src": [0, 2], "weight": 9, "macro_tag": "Политика"}]"""
+            } else {
+                """[{"title": "Заголовок конкретного события", "src": [0, 2], "weight": 9}]"""
+            }
+
+            return """
+                Задача: Склей полные дубликаты и выдели наиболее значимые независимые новости.
+                
+                ПРАВИЛА:
+                1. СЛИЯНИЕ ДУБЛИКАТОВ: Объединяй индексы в "src" (src: [ix1, ix2]) ТОЛЬКО если новости описывают один и тот же конкретный инцидент или прямое развитие одной ситуации.
+                2. СТРОГИЙ ЗАПРЕТ ДАЙДЖЕСТОВ: Категорически ЗАПРЕЩЕНО объединять независимые события по общей тематике, сфере или городу. Никаких сборных тем («Новости дня», «События в регионе», «Сводка происшествий»). Каждое независимое событие — строго отдельный объект.
+                3. ОТБОР И ФИЛЬТРАЦИЯ (НЕ БОЛЕЕ $targetLimit ТЕМ):
+                   - Оставляй только важные, резонансные события. Мелкий инфошум, бытовые единичные случаи и спам просто ВЫБРАСЫВАЙ (не включай в ответ).
+                   - Если независимых событий больше $targetLimit, отдавай предпочтение темам с наибольшим весом (w) и числом сообщений (cnt) и просто ОТБРАСЫВАЙ менее важные.
+                   - Запрещено сжимать или объединять независимые события между собой ради попадания в лимит.
+                   - Оценивай итоговый "weight" строго по шкале от 1 до 10 (общественная значимость события).
+                   - Темы с флагом ob считай приоритетными. Их вес в выводе умножай на 1.3, но максимум 10.
+                4. ОДИНОЧНЫЕ СОБЫТИЯ: Если важное событие не имеет дубликатов в списке — возвращай его отдельным объектом: "src": [ix].
+                5. ЗАПРЕЩЕННЫЕ ТЕМЫ: Если новость относится к запрещенным темам ('$banned') — удали её и не включай в итоговый список.
+                6. СТИЛЬ: Заголовки в стиле Smart Casual, точно отражающие суть конкретного инцидента.$macroTagRule
+                
+                Ввод: [{"ix": 0, "t": "...", "kw": "...", "w": 5, "cnt": 3, "ob": false}]
+                Формат ответа (СТРОГО JSON массив):
+                $outputFormatExample
+                
+                Язык заголовков и ответа: $lang.
+                Данные: $jsonInput
+            """.trimIndent()
+        }
+
+        fun buildMacroTagsPrompt(
+            topics: List<Topics>,
+            lang: String,
+            existingThemeNames: List<String>
+        ): String {
+            val existingHint = if (existingThemeNames.isNotEmpty()) {
+                "По возможности используй наиболее подходящую краткую категорию из уже существующих: ${existingThemeNames.joinToString(", ")}. "
+            } else ""
+            val indexedInput = topics.mapIndexed { localIdx, topic ->
+                JSONObject().apply {
+                    put("ix", localIdx)
+                    put("t", topic.title)
+                    put("kw", topic.keywords.joinToString(", "))
+                }
+            }
+            val jsonInput = JSONArray(indexedInput).toString()
+
+            return """
+                Задача: Присвой каждой новости ровно 1 краткую верхнеуровневую категорию (macro_tag).
+                ПРАВИЛА:
+                1. Предпочитай краткие однословные категории (Политика, Экономика, Технологии, Мир, Наука, Общество, Право, Безопасность, Культура, Спорт, Происшествия и т.д.). Избегай дублирующих длинных формулировок («Мир» вместо «В мире» или «Мировые новости»).
+                2. ${existingHint}Если ни одна из существующих не подходит — укажи новую краткую категорию.
+                3. Верни объект строго для каждого входного индекса ix.
+                
+                Язык категорий: $lang.
+                Формат ответа (СТРОГО JSON массив):
+                [{"ix": 0, "macro_tag": "Политика"}]
+                
+                Данные: $jsonInput
+            """.trimIndent()
+        }
 
         fun buildExtractionPrompt(
             batch: List<Message>,
@@ -1566,15 +2218,24 @@ class NewsSummarizer(private val llm: LLMClient) {
             """.trimIndent()
         }
 
-        fun buildSummaryPrompt(batch: List<SummaryPayload>, lang: String, banned: String, isBlitz: Boolean): String {
+        fun buildSummaryPrompt(
+            batch: List<SummaryPayload>,
+            lang: String,
+            banned: String,
+            isBlitz: Boolean,
+            existingThemeNames: List<String> = emptyList()
+        ): String {
             val jsonInput = JSONArray(batch.map { item ->
                 JSONObject().apply {
                     put("id", item.topic.id)
                     put("news_content", item.contentPayload)
                     put("keywords", JSONArray (item.topic.keywords))
-                    if (!isBlitz) put("requires_update_header", item.requiresUpdateHeader)
                 }
             })
+
+            val existingThemesHint = if (existingThemeNames.isNotEmpty()) {
+                " По возможности используй наиболее подходящую краткую категорию из уже существующих (${existingThemeNames.joinToString(", ")})."
+            } else ""
 
             return if (isBlitz) {
                 """
@@ -1602,13 +2263,14 @@ class NewsSummarizer(private val llm: LLMClient) {
                 Ты — профессиональный журналист-аналитик ведущего новостного издания. Твоя задача — формировать качественные, фактурные и глубокие новостные материалы.
                 
                 ИНСТРУКЦИИ:
-                1. СТРУКТУРА И ФАКТУРА:
-                   - Сохраняй всю фактуру оригиналов (цифры, имена, даты, суммы, должности и термины). Поверхностные обобщения запрещены. Материал должен строго раскрывать темы, указанные в 'keywords'.
-                   - Разбивай текст на несколько абзацев, если его объём достаточно большой.
-                   - Оптимальный объём текста - 150-300 слов. Если информации много — до 500–600 слов. Формируй естественный объем текста строго на основе полноты исходной фактуры.
-                   - Не сжимай насыщенный фактами материал в куцые 3-4 предложения.
-                   - Если requires_update_header = true: пиши ТОЛЬКО дополнение (свежие факты, отсутствующие в предыстории).
-                2.СТИЛЬ И РИТМ: Связный глубокий нарратив без канцелярита. Чередуй короткие и сложные предложения. Активный залог вместо страдательного («суд оштрафовал», а не «был наложен штраф»). Ключевые цитаты — прямой речью в кавычках («»).
+                1. СТРУКТУРА И ПОЛНОТА ФАКТУРЫ (БЕЗ ПОТЕРИ ДЕТАЛЕЙ И КЛЮЧЕВЫХ СЛОВ):
+                   - Включай ВСЮ ключевую фактуру, имеющуюся в 'news_content' (все важные цифры, имена, даты, суммы, должности, причину и последствия). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО игнорировать передаваемые детали или урезать значимые факты.
+                   - Текст должен полностью раскрывать тему и смысл КАЖДОГО ключевого слова из 'keywords'.
+                   - Если передано несколько сообщений по ID — интегрируй детали и подпункты из КАЖДОГО из них в итоговую статью.
+                   - СТРОГАЯ ДОСТОВЕРНОСТЬ: Все факты, имена, даты и цифры должны соответствовать 'news_content'. Если события ещё не произошло (например, идет анонс, сбор вопросов или подготовка) — ЗАПРЕЩЕНО утверждать, что событие уже состоялось или завершилось!
+                   - Если в 'news_content' есть блок 'ПРЕДЫДУЩИЙ КОНТЕКСТ СЮЖЕТА' — используй его только как справочный фон: пиши самостоятельную новость с фокусом на новых событиях, не пересказывая старую статью целиком.
+                   - Оптимальный объём статьи — 150–350 слов. Если фактуры много — формируй развёрнутый текст (до 500 слов). Обязательно разбивай текст от 4 предложений на 2–4 логических абзаца, разделяя их двойным переносом строки (\n\n) внутри поля "text". Запрещено сжимать содержательную новость в куцые 2-3 предложения.
+                2. СТИЛЬ И РИТМ: Связный глубокий нарратив без канцелярита. Чередуй короткие и сложные предложения. Активный залог вместо страдательного («суд оштрафовал», а не «был наложен штраф»). Ключевые цитаты — прямой речью в кавычках («»).
                 СТОП-СЛОВА: «стоит отметить», «важно подчеркнуть», «как стало известно», «неотъемлемая часть» и т.д.
                 БЕЗ МОРАЛИ В КОНЦЕ: Завершай текст последним фактом, цифрой или цитатой. Никаких выводов о будущем («время покажет», «будем следить» и прочее).
                 ПРИМЕР ХОРОШЕГО СТИЛЯ:
@@ -1617,10 +2279,10 @@ class NewsSummarizer(private val llm: LLMClient) {
                 3. ДОСТОВЕРНОСТЬ: Строй текст исключительно на news_content.
                 4. ТОЧНОСТЬ ДАННЫХ: Даты, суммы, имена и статистика — строго без округлений и обобщений.
                 5. УМНАЯ ФИЛЬТРАЦИЯ: Игнорируй ('$banned'). Если материал нарушает политики безопасности — верни "text": "REJECTED". Если в материале нет никакой новой фактуры по сравнению с 'ПРЕДЫДУЩИЙ КОНТЕКСТ СЮЖЕТА' — верни "text": "NO_UPDATE".
-                6. МАКРОКАТЕГОРИЯ: 1 верхнеуровневая категория (Политика, Экономика, Технологии и т.д.).
-                7. ЗАГОЛОВОК: Конкретный, отражающий суть события, без кликбейта.
+                6. МАКРОКАТЕГОРИЯ: 1 краткая верхнеуровневая категория (желательно одним словом: Политика, Экономика, Технологии, Мир, Наука, Общество и т.д.). Заменяй длинные синонимы на более краткие («Мир» вместо «В мире» или «Мировые новости»).$existingThemesHint
+                7. ЗАГОЛОВОК: Конкретный, точно отражающий суть события, без кликбейта и неверных утверждений.
                 8. ПОЛНОТА ОТВЕТА (СТРОГО): В ответе ДОЛЖНО БЫТЬ РОВНО ${batch.size} объектов — по одному на каждый входной id.
-                9.ЖУРНАЛИСТСКАЯ АТРИБУЦИЯ:
+                9. ЖУРНАЛИСТСКАЯ АТРИБУЦИЯ:
                 Фактура должна иметь контекстную привязку: вводи названия изданий/каналов непосредственно в текст («как выяснил [Источник]», «по информации [Источник]»).
                 Разделяй фактуру: если утверждение является эксклюзивом, оценкой или инсайдом конкретного медиа, ссылка на него обязательна; общеизвестные факты не требуют повторения источника в каждом предложении.
                 Избегай канцелярских штампов при упоминании («источником данной информации является...»). Запрещено выносить перечень источников в конец статьи отдельным блоком.
@@ -1736,7 +2398,7 @@ class NewsSummarizer(private val llm: LLMClient) {
             response: String,
             batch: List<SummaryPayload>,
             llmParser: LLMClient,
-            bannedWords: String,
+            bannedWords: Set<String>,
             onContentBlocked: (() -> Unit)? = null
         ): ParsedSummaryBatch {
             val (jsonArray, _) = llmParser.safeParseJsonArray(response)
@@ -1782,7 +2444,8 @@ class NewsSummarizer(private val llm: LLMClient) {
                         continue
                     }
 
-                    if (original != null && summary.trim().length > 15 && !bannedWords.contains(macroTag ?: " null ")) {
+                    val isMacroTagBanned = macroTag != null && macroTag.trim().lowercase() in bannedWords
+                    if (original != null && summary.trim().length > 15 && !isMacroTagBanned) {
                         results.add(SummaryResult(
                             id = original.topic.id,
                             summary = summary,

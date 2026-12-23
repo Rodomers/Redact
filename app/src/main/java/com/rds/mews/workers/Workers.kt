@@ -353,7 +353,10 @@ class ParserWorker(
     ): List<MinifluxEntry> {
         if (serverFeedId != null) {
             try {
-                return minifluxClient.getEntries(serverFeedId, cursorTimeMs, limit = 500)
+                val entries = minifluxClient.getEntries(serverFeedId, cursorTimeMs, limit = 500)
+                if (entries.isNotEmpty()) {
+                    return entries
+                }
             } catch (e: Exception) {
                 Log.w("ParserWorker", "Miniflux failed, falling back to RSS for ${source.id}", e)
             }
