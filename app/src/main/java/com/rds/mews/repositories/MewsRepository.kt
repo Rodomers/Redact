@@ -6,15 +6,12 @@ import android.util.Log
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import coil.Coil
-import com.rds.mews.GeminiApiKeyProvider
-import com.rds.mews.MinifluxAddressProvider
-import com.rds.mews.MinifluxApiKeyProvider
-import com.rds.mews.ProxyAddressProvider
+import com.rds.mews.GatewayAddressProvider
 import com.rds.mews.R
-import com.rds.mews.RSSHubAddressProvider
-import com.rds.mews.RssHubApiKeyProvider
+import com.rds.mews.core.GatewayHealthStatus
 import com.rds.mews.core.MewsImageLoaderFactory
 import com.rds.mews.core.NetworkMonitor
+import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.core.media.MediaCacheManager
 import com.rds.mews.core.media.MediaUrlExtractor
 import com.rds.mews.core.media.PerceptualHashUtils
@@ -125,12 +122,18 @@ object MewsRepository {
 
     var isInitialized = false
         private set
-    var DEFAULT_GEMINI_API_KEY: String = ""
-    var SERVER_KEY: String = ""
-    var MINIFLUX_KEY: String = ""
-    var PROXY_ADDRESS: String = ""
-    var HUB_ADDRESS: String = ""
-    var MINIFLUX_ADDRESS: String = ""
+    const val SERVER_POOL_KEY_SENTINEL = "__MEWS_SERVER_POOL__"
+    private const val LEGACY_HARDCODED_GEMINI_KEY_SHA256 =
+        "d33c5043bb969731cdd08ae6c2d769fae33fee3d632a08ddb5b5030370aecc58"
+
+    fun isLegacyDefaultGeminiKey(key: String): Boolean {
+        val trimmed = key.trim()
+        if (trimmed.isEmpty()) return false
+        return GatewayAuthManager.sha256Hex(trimmed.toByteArray(Charsets.UTF_8)) == LEGACY_HARDCODED_GEMINI_KEY_SHA256
+    }
+
+    var DEFAULT_GEMINI_API_KEY: String = SERVER_POOL_KEY_SENTINEL
+    var GATEWAY_ADDRESS: String = ""
 
     private val _updatingTitles = MutableStateFlow(false)
     val updatingTitles = _updatingTitles.asStateFlow()
@@ -206,12 +209,16 @@ object MewsRepository {
         this.networkMonitor = NetworkMonitor(appContext)
         this.externalScope = externalScope
 
-        this.DEFAULT_GEMINI_API_KEY = GeminiApiKeyProvider().getKey()
-        this.SERVER_KEY = RssHubApiKeyProvider().getKey()
-        this.MINIFLUX_KEY = MinifluxApiKeyProvider().getKey()
-        this.PROXY_ADDRESS = ProxyAddressProvider().getKey()
-        this.HUB_ADDRESS = RSSHubAddressProvider().getKey()
-        this.MINIFLUX_ADDRESS = MinifluxAddressProvider().getKey()
+        this.DEFAULT_GEMINI_API_KEY = SERVER_POOL_KEY_SENTINEL
+        this.GATEWAY_ADDRESS = GatewayAddressProvider().getKey()
+        GatewayAuthManager.init(appContext)
+        // Legacy direct-server credentials/addresses commented out during Gateway migration:
+        // this.DEFAULT_GEMINI_API_KEY = GeminiApiKeyProvider().getKey()
+        // this.SERVER_KEY = RssHubApiKeyProvider().getKey()
+        // this.MINIFLUX_KEY = MinifluxApiKeyProvider().getKey()
+        // this.PROXY_ADDRESS = ProxyAddressProvider().getKey()
+        // this.HUB_ADDRESS = RSSHubAddressProvider().getKey()
+        // this.MINIFLUX_ADDRESS = MinifluxAddressProvider().getKey()
 
         setContext(appContext)
 
@@ -250,28 +257,35 @@ object MewsRepository {
         useThemesPriority = createSettingFlow( { it.useThemesPriority }, false)
         enableUpdateNotification = createSettingFlow( { it.enableUpdateNotification }, false)
         enableEventsNotification = createSettingFlow( { it.enableBurstNotification }, false )
-        llmModel = createSettingFlow({ it.llmModel }, GeminiModelOption.FLASH_LATEST)
+        llmModel = createSettingFlow({ it.llmModel }, defaultModel)
 
-        userApiKey = createSettingFlow({
-            it.userApiKey.ifBlank { DEFAULT_GEMINI_API_KEY }
-        }, DEFAULT_GEMINI_API_KEY)
-
-        additionalApiKeys = createSettingFlow({
-            it.additionalApiKeys
-        }, emptyList())
-
-        userApiKeys = createSettingFlow({ settings ->
-            val combined = (listOf(settings.userApiKey) + settings.additionalApiKeys)
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-            val withoutDefault = if (combined.size > 1) {
-                combined.filter { it != DEFAULT_GEMINI_API_KEY }
-            } else {
-                combined
+        val normalizedPersonalKeysFlow = settingsFlow
+            .map { it.userApiKey to it.additionalApiKeys }
+            .distinctUntilChanged()
+            .map { (primaryKey, extraKeys) ->
+                (listOf(primaryKey) + extraKeys)
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() && it != DEFAULT_GEMINI_API_KEY && !isLegacyDefaultGeminiKey(it) }
+                    .distinct()
+                    .take(5)
             }
-            withoutDefault.ifEmpty { listOf(DEFAULT_GEMINI_API_KEY) }.take(5)
-        }, listOf(DEFAULT_GEMINI_API_KEY))
+            .catch { e ->
+                Log.e(TAG, "Critical error in normalized keys flow", e)
+                emit(emptyList())
+            }
+            .stateIn(externalScope, SharingStarted.Eagerly, emptyList())
+
+        userApiKey = normalizedPersonalKeysFlow
+            .map { it.firstOrNull() ?: DEFAULT_GEMINI_API_KEY }
+            .stateIn(externalScope, SharingStarted.Eagerly, DEFAULT_GEMINI_API_KEY)
+
+        additionalApiKeys = normalizedPersonalKeysFlow
+            .map { it.drop(1) }
+            .stateIn(externalScope, SharingStarted.Eagerly, emptyList())
+
+        userApiKeys = normalizedPersonalKeysFlow
+            .map { it.ifEmpty { listOf(DEFAULT_GEMINI_API_KEY) } }
+            .stateIn(externalScope, SharingStarted.Eagerly, listOf(DEFAULT_GEMINI_API_KEY))
 
         doNotBlockSources = createSettingFlow({ it.doNotBlockSources }, false)
 
@@ -482,7 +496,7 @@ object MewsRepository {
     val failedTitles: StateFlow<Int> = _failedTitles.asStateFlow()
 
     suspend fun checkGeminiApiKey(key: String): Boolean {
-        return validateGeminiKey(key, PROXY_ADDRESS, SERVER_KEY, proxyEnabled.value)
+        return validateGeminiKey(key, proxyEnabled.value)
     }
 
     fun addSource(context: Context, name: String, link: String) {
@@ -947,14 +961,17 @@ object MewsRepository {
     fun setUserApiKeys(keys: List<String>) = updateSetting { current ->
         val cleaned = keys
             .map { it.trim() }
-            .filter { it.isNotBlank() && it != DEFAULT_GEMINI_API_KEY }
+            .filter { it.isNotBlank() && it != DEFAULT_GEMINI_API_KEY && !isLegacyDefaultGeminiKey(it) }
             .distinct()
             .take(5)
 
         if (cleaned.isEmpty()) {
             current.copy(
-                userApiKey = DEFAULT_GEMINI_API_KEY,
-                additionalApiKeys = emptyList()
+                userApiKey = "",
+                additionalApiKeys = emptyList(),
+                llmModel = defaultModel,
+                filterTopics = false,
+                titlesNum = if (current.titlesNum.num > 20) HeadersNum.NUM_10 else current.titlesNum
             )
         } else {
             current.copy(
@@ -1071,39 +1088,28 @@ object MewsRepository {
         }
     }
 
+    suspend fun checkGatewayHealthStatus(): GatewayHealthStatus {
+        if (GATEWAY_ADDRESS.isBlank()) {
+            setTooltipState(TooltipOptions.ServerUnavailable)
+            return GatewayHealthStatus()
+        }
+        val status = networkMonitor.checkGatewayHealth(GATEWAY_ADDRESS)
+        if (!status.isAllHealthy) {
+            setTooltipState(TooltipOptions.ServerUnavailable)
+        }
+        return status
+    }
+
     suspend fun checkHubHealth(): Boolean {
-        val enableProxy = proxyEnabled.first()
-        return networkMonitor.checkHubHealth(
-            HUB_ADDRESS,
-            SERVER_KEY,
-            enableProxy
-        )
+        return networkMonitor.checkHubHealth(GATEWAY_ADDRESS)
     }
 
     suspend fun checkParserHealth(): Boolean {
-        val enableProxy = proxyEnabled.first()
-        return networkMonitor.checkParserHealth(
-            MINIFLUX_ADDRESS,
-            SERVER_KEY,
-            enableProxy
-        )
+        return networkMonitor.checkParserHealth(GATEWAY_ADDRESS)
     }
 
     suspend fun checkServersHealth(): Boolean {
-        if (HUB_ADDRESS.isBlank() && MINIFLUX_ADDRESS.isBlank()) {
-            return false
-        }
-        val enableProxy = proxyEnabled.first()
-        val isHealthy = networkMonitor.checkServersHealth(
-            HUB_ADDRESS,
-            MINIFLUX_ADDRESS,
-            SERVER_KEY,
-            enableProxy
-        )
-        if (!isHealthy) {
-            setTooltipState(TooltipOptions.ServerUnavailable)
-        }
-        return isHealthy
+        return checkGatewayHealthStatus().isAllHealthy
     }
 
     fun saveLastError(failure: SummarizationResult.Failure) {
@@ -1290,7 +1296,7 @@ object MewsRepository {
         val websiteLinks = messages.filter { !it.link.contains("t.me") }
 
         val telegramDeferreds = if (telegramLinks.isNotEmpty()) {
-            val scraper = com.rds.mews.core.TelegramRssClient(proxyEnabled.value)
+            val scraper = com.rds.mews.core.TelegramRssClient()
             telegramLinks.map { message ->
                 async(Dispatchers.IO) {
                     try {
@@ -1309,7 +1315,7 @@ object MewsRepository {
         } else emptyList()
 
         val websiteHttpClient = if (websiteLinks.isNotEmpty()) {
-            com.rds.mews.core.SharedHttpClient.createInstance(HUB_ADDRESS, SERVER_KEY, enableProxy = proxyEnabled.value)
+            com.rds.mews.core.SharedHttpClient.createInstance()
         } else null
 
         val websiteDeferreds = if (websiteLinks.isNotEmpty() && websiteHttpClient != null) {

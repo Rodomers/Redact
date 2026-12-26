@@ -2,9 +2,11 @@ package com.rds.mews.core.summarizer
 
 import android.util.Log
 import com.rds.mews.core.SharedHttpClient
+import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.settings_manager.GeminiException
 import com.rds.mews.settings_manager.SummarizationErrorType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -49,7 +51,7 @@ class LLMClient(
     val apiKey: String = "",
     val MODEL: String = MewsRepository.defaultModel.apiModelName,
     private val URL_TEMPLATE: String = "https://generativelanguage.googleapis.com/v1beta/models/%MODEL%:generateContent",
-    enableProxy: Boolean = false
+    private val enableProxy: Boolean = false
 ) : Closeable {
     var currentModelApiName = MODEL.ifBlank { MewsRepository.defaultModel.apiModelName }
     var currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
@@ -58,7 +60,7 @@ class LLMClient(
     private val keyModels = ConcurrentHashMap<String, String>()
     private val exhaustedKeys = ConcurrentHashMap.newKeySet<String>()
 
-    private val httpClient = SharedHttpClient.createInstance(MewsRepository.PROXY_ADDRESS, MewsRepository.SERVER_KEY, enableProxy = enableProxy)
+    private val httpClient = SharedHttpClient.createInstance(readTimeoutSeconds = 90L)
     private val jsonParser = SharedHttpClient.jsonParser
     private val MAX_RETRIES = 3
     private val TAG = "LLMClient"
@@ -79,27 +81,40 @@ class LLMClient(
         exhaustedKeys.add(targetKey)
     }
 
+    private fun isServerPoolKey(targetKey: String): Boolean {
+        return targetKey.isBlank() || targetKey == MewsRepository.DEFAULT_GEMINI_API_KEY
+    }
+
     fun getModelForKey(targetKey: String): String {
-        return keyModels.getOrPut(targetKey) { currentModelApiName }
+        val effectiveKey = targetKey.ifBlank { apiKey }
+        if (isServerPoolKey(effectiveKey)) {
+            return MewsRepository.defaultModel.apiModelName
+        }
+        return keyModels.getOrPut(effectiveKey) { currentModelApiName }
     }
 
     fun switchToFallbackModel(targetKey: String = apiKey): Boolean {
+        val effectiveKey = targetKey.ifBlank { apiKey }
+        if (isServerPoolKey(effectiveKey)) {
+            return false
+        }
+
         val models = MewsRepository.geminiModelsList.filter { !it.apiModelName.lowercase().contains("pro") }
-        val activeModel = getModelForKey(targetKey)
+        val activeModel = getModelForKey(effectiveKey)
         val currentIndex = models.indexOfFirst { it.apiModelName == activeModel }
 
         if (currentIndex > 0) {
             val nextModel = models[currentIndex - 1].apiModelName
-            keyModels[targetKey] = nextModel
-            if (targetKey == apiKey) {
+            keyModels[effectiveKey] = nextModel
+            if (effectiveKey == apiKey) {
                 currentModelApiName = nextModel
                 currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
             }
             return true
         } else if (currentIndex == -1 && models.isNotEmpty()) {
             val nextModel = models.first().apiModelName
-            keyModels[targetKey] = nextModel
-            if (targetKey == apiKey) {
+            keyModels[effectiveKey] = nextModel
+            if (effectiveKey == apiKey) {
                 currentModelApiName = nextModel
                 currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
             }
@@ -114,9 +129,29 @@ class LLMClient(
         targetApiKey: String = apiKey
     ): String {
         val effectiveKey = targetApiKey.ifBlank { apiKey }
+        val isServerPool = isServerPoolKey(effectiveKey)
+        val useGateway = isServerPool || enableProxy
+
         val limiter = rateLimiters.getOrPut(effectiveKey) { SmartRateLimiter() }
         val activeModel = getModelForKey(effectiveKey)
-        val targetUrl = URL_TEMPLATE.replace("%MODEL%", activeModel)
+
+        val targetUrl = if (useGateway) {
+            val gatewayBase = GatewayAuthManager.normalizeGatewayBaseUrl(MewsRepository.GATEWAY_ADDRESS)
+            if (gatewayBase.isBlank()) {
+                throw GeminiException(SummarizationErrorType.NO_NETWORK, "Gateway address is not configured")
+            }
+            "$gatewayBase/v1/gemini/$activeModel"
+        } else {
+            URL_TEMPLATE.replace("%MODEL%", activeModel)
+        }
+
+        val requestHeaders = buildMap {
+            put("Content-Type", "application/json")
+            put("Accept", "application/json")
+            if (!isServerPool) {
+                put("x-goog-api-key", effectiveKey)
+            }
+        }
 
         val config = customConfig ?: GenerationConfig(
             temperature = 0.5,
@@ -145,10 +180,7 @@ class LLMClient(
                 val response = httpClient.post(
                     url = targetUrl,
                     body = requestBodyString,
-                    headers = mapOf(
-                        "x-goog-api-key" to effectiveKey,
-                        "Content-Type" to "application/json"
-                    )
+                    headers = requestHeaders
                 )
 
                 val responseString = response.body
@@ -158,17 +190,56 @@ class LLMClient(
 
                 if (responseStatus != 200) {
                     when (responseStatus) {
+                        0 -> {
+                            val networkError = response.error
+                            if (networkError is CancellationException) throw networkError
+                            lastException = networkError
+                            if (attempt >= MAX_RETRIES) {
+                                if (networkError is java.net.SocketTimeoutException) {
+                                    throw GeminiException(
+                                        SummarizationErrorType.NETWORK_TIMEOUT,
+                                        "Network timeout during Gemini call: ${networkError.message}"
+                                    )
+                                }
+                                throw GeminiException(
+                                    SummarizationErrorType.NO_NETWORK,
+                                    networkError?.message ?: "Network error during Gemini call"
+                                )
+                            }
+                            attempt++
+                            delay(1000L.milliseconds)
+                            continue
+                        }
                         429 -> {
                             handle429Error(responseString, attempt, limiter)
                             attempt++
                             continue
                         }
-                        403 -> throw GeminiException(SummarizationErrorType.API_KEY_INVALID, "HTTP 403: ${response.status}")
+                        401, 403 -> {
+                            if (isServerPool) {
+                                throw GeminiException(
+                                    SummarizationErrorType.UNKNOWN_ERROR,
+                                    "Gateway/Pool HTTP $responseStatus: ${responseString.take(200)}"
+                                )
+                            } else {
+                                throw GeminiException(
+                                    SummarizationErrorType.API_KEY_INVALID,
+                                    "HTTP $responseStatus: ${responseString.take(200)}"
+                                )
+                            }
+                        }
                         400 -> throw GeminiException(SummarizationErrorType.UNKNOWN_ERROR, "HTTP 400: Content too large or malformed request")
                         else -> {
-                            if (attempt >= MAX_RETRIES) {
-                                throw GeminiException(SummarizationErrorType.UNKNOWN_ERROR, "HTTP Status Error: ${response.status}")
+                            val isTransient = responseStatus == 408 || responseStatus in 500..599
+                            if (!isTransient || attempt >= MAX_RETRIES) {
+                                throw GeminiException(
+                                    SummarizationErrorType.UNKNOWN_ERROR,
+                                    "HTTP $responseStatus: ${responseString.take(200)}"
+                                )
                             }
+                            attempt++
+                            delay(2000L.milliseconds)
+                            continue
                         }
                     }
                 }
@@ -220,6 +291,8 @@ class LLMClient(
                 throw e
             } catch (_: TimeoutCancellationException) {
                 throw GeminiException(SummarizationErrorType.NETWORK_TIMEOUT, "Network timeout during Gemini call")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastException = e
                 attempt++
@@ -264,84 +337,90 @@ class LLMClient(
         } ?: 0L
     }
 
-    fun safeParseJsonArray(str: String): Pair<JSONArray, Boolean> {
-        val len = str.length
-        var cursor = 0
-
-        while (cursor < len) {
-            val start = str.indexOf('[', cursor)
-            if (start == -1) break
-
-            val end = findMatchingCloseBracket(str, start)
-
-            if (end != -1) {
-                val candidate = str.substring(start, end + 1)
-                try {
-                    val json = JSONArray(candidate)
-                    return Pair(json, candidate.length != str.length)
-                } catch (_: JSONException) {
-                }
-            }
-            cursor = start + 1
-        }
-
-        return Pair(JSONArray(), true)
-    }
+    fun safeParseJsonArray(str: String): Pair<JSONArray, Boolean> = Companion.safeParseJsonArray(str)
 
     /**
      * [СПОРНАЯ ХРЕНЬ]: Извлечение и парсинг одиночного JSON-объекта (требуется для извлечения сущностей NER из пункта 3.1 спецификации).
      */
-    fun safeParseJsonObject(str: String): JSONObject? {
-        val len = str.length
-        var cursor = 0
+    fun safeParseJsonObject(str: String): JSONObject? = Companion.safeParseJsonObject(str)
 
-        while (cursor < len) {
-            val start = str.indexOf('{', cursor)
-            if (start == -1) break
+    companion object {
+        fun safeParseJsonArray(str: String): Pair<JSONArray, Boolean> {
+            val len = str.length
+            var cursor = 0
 
-            val end = findMatchingCloseBracket(str, start, '{', '}')
+            while (cursor < len) {
+                val start = str.indexOf('[', cursor)
+                if (start == -1) break
 
-            if (end != -1) {
-                val candidate = str.substring(start, end + 1)
-                try {
-                    return JSONObject(candidate)
-                } catch (_: JSONException) {
+                val end = findMatchingCloseBracket(str, start)
+
+                if (end != -1) {
+                    val candidate = str.substring(start, end + 1)
+                    try {
+                        val json = JSONArray(candidate)
+                        return Pair(json, candidate.length != str.length)
+                    } catch (_: JSONException) {
+                    }
+                }
+                cursor = start + 1
+            }
+
+            return Pair(JSONArray(), true)
+        }
+
+        fun safeParseJsonObject(str: String): JSONObject? {
+            val len = str.length
+            var cursor = 0
+
+            while (cursor < len) {
+                val start = str.indexOf('{', cursor)
+                if (start == -1) break
+
+                val end = findMatchingCloseBracket(str, start, '{', '}')
+
+                if (end != -1) {
+                    val candidate = str.substring(start, end + 1)
+                    try {
+                        return JSONObject(candidate)
+                    } catch (_: JSONException) {
+                    }
+                }
+                cursor = start + 1
+            }
+            return null
+        }
+
+        private fun findMatchingCloseBracket(str: String, start: Int, openChar: Char = '[', closeChar: Char = ']'): Int {
+            var balance = 0
+            var inString = false
+            var isEscaped = false
+
+            for (i in start until str.length) {
+                val c = str[i]
+                if (isEscaped) {
+                    isEscaped = false
+                    continue
+                }
+                if (c == '\\') {
+                    isEscaped = true
+                    continue
+                }
+                if (c == '"') {
+                    inString = !inString
+                    continue
+                }
+                if (!inString) {
+                    if (c == openChar) {
+                        balance++
+                    } else if (c == closeChar) {
+                        balance--
+                        if (balance == 0) return i
+                    }
                 }
             }
-            cursor = start + 1
+            return -1
         }
-        return null
-    }
-
-    private fun findMatchingCloseBracket(str: String, start: Int, openChar: Char = '[', closeChar: Char = ']'): Int {
-        var balance = 0
-        var inString = false
-        var isEscaped = false
-
-        for (i in start until str.length) {
-            val c = str[i]
-            if (isEscaped) {
-                isEscaped = false
-                continue
-            }
-            if (c == '\\') {
-                isEscaped = true
-                continue
-            }
-            if (c == '"') {
-                inString = !inString
-                continue
-            }
-            if (!inString) {
-                if (c == openChar) {
-                    balance++
-                } else if (c == closeChar) {
-                    balance--
-                    if (balance == 0) return i
-                }
-            }
-        }
-        return -1
     }
 
     override fun close() {
@@ -397,13 +476,44 @@ class LLMClient(
     data class Part(val text: String)
 }
 
-suspend fun validateGeminiKey(apiKey: String, proxyIp: String, proxyKey: String, enableProxy: Boolean): Boolean {
+suspend fun validateGeminiKey(apiKey: String, enableProxy: Boolean): Boolean {
     return withContext(Dispatchers.IO) {
-        val client = SharedHttpClient.createInstance(proxyIp, proxyKey, enableProxy)
+        val client = SharedHttpClient.createInstance()
         try {
-            val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey"
-            val getUrl = client.get(url)
-            getUrl.status == 200
+            suspend fun validateViaGateway(): Boolean {
+                val gatewayBase = GatewayAuthManager.normalizeGatewayBaseUrl(MewsRepository.GATEWAY_ADDRESS)
+                if (gatewayBase.isBlank()) return false
+                val res = client.get(
+                    url = "$gatewayBase/v1/gemini/validate",
+                    headers = mapOf(
+                        "x-goog-api-key" to apiKey,
+                        "Accept" to "application/json"
+                    )
+                )
+                return res.status == 200
+            }
+
+            if (enableProxy) {
+                return@withContext validateViaGateway()
+            }
+
+            val directRes = client.get(
+                url = "https://generativelanguage.googleapis.com/v1beta/models",
+                headers = mapOf(
+                    "x-goog-api-key" to apiKey,
+                    "Accept" to "application/json"
+                )
+            )
+            if (directRes.status == 200) return@withContext true
+
+            // If direct validation is geo-blocked or unreachable, fall back to gateway validation
+            // so users can still enter their first personal key and then enable the proxy toggle.
+            val isGeoOrNetworkIssue = directRes.status == 0 ||
+                directRes.body.contains("location", ignoreCase = true)
+            if (isGeoOrNetworkIssue) {
+                return@withContext validateViaGateway()
+            }
+            false
         } catch (e: Exception) {
             Log.e("LLMClientValidation", "Validation failed: ${e.message}")
             false

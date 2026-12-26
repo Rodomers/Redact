@@ -1,6 +1,7 @@
 package com.rds.mews.settings_manager
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.dataStore
 import androidx.datastore.migrations.SharedPreferencesMigration
@@ -72,6 +73,42 @@ private val Context.dataStore: DataStore<AppSettings> by dataStore(
 
                     lastError = migratedError
                 )
+            },
+            // миграция старого ключа на новую версию
+            object : DataMigration<AppSettings> {
+                override suspend fun shouldMigrate(currentData: AppSettings): Boolean {
+                    return MewsRepository.isLegacyDefaultGeminiKey(currentData.userApiKey) ||
+                        currentData.additionalApiKeys.any { MewsRepository.isLegacyDefaultGeminiKey(it) }
+                }
+
+                override suspend fun migrate(currentData: AppSettings): AppSettings {
+                    val cleaned = (listOf(currentData.userApiKey) + currentData.additionalApiKeys)
+                        .map { it.trim() }
+                        .filter {
+                            it.isNotBlank() &&
+                                it != MewsRepository.SERVER_POOL_KEY_SENTINEL &&
+                                !MewsRepository.isLegacyDefaultGeminiKey(it)
+                        }
+                        .distinct()
+                        .take(5)
+
+                    return if (cleaned.isEmpty()) {
+                        currentData.copy(
+                            userApiKey = "",
+                            additionalApiKeys = emptyList(),
+                            llmModel = MewsRepository.defaultModel,
+                            filterTopics = false,
+                            titlesNum = if (currentData.titlesNum.num > 20) HeadersNum.NUM_10 else currentData.titlesNum
+                        )
+                    } else {
+                        currentData.copy(
+                            userApiKey = cleaned.first(),
+                            additionalApiKeys = cleaned.drop(1)
+                        )
+                    }
+                }
+
+                override suspend fun cleanUp() {}
             }
         )
     }

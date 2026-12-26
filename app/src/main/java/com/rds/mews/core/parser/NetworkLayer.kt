@@ -1,6 +1,7 @@
 package com.rds.mews.core.parser
 
 import com.rds.mews.core.SharedHttpClient
+import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.localcore.SourceType
 import com.rds.mews.localcore.defineSourceType
 import com.rds.mews.repositories.MewsRepository
@@ -9,13 +10,18 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
-import java.net.URLEncoder
 
 @Serializable
-data class MinifluxFeedCreationRequest(
+data class GatewayFeedAddRequest(
+    val feed_url: String
+)
+
+@Serializable
+data class GatewayFeedSyncRequest(
     val feed_url: String,
-    val category_id: Long = 1,
-    val crawler: Boolean
+    val published_after: Long,
+    val limit: Int = 500,
+    val auto_create: Boolean = true
 )
 
 @Serializable
@@ -44,127 +50,67 @@ class MinifluxClient(
     private val httpClient: SharedHttpClient.JdkClient
 ) {
     val isConfigured: Boolean
-        get() = MewsRepository.MINIFLUX_ADDRESS.isNotBlank()
+        get() = MewsRepository.GATEWAY_ADDRESS.isNotBlank()
 
-    private val baseUrl: String
-        get() {
-            val addr = MewsRepository.MINIFLUX_ADDRESS.trim().removeSuffix("/")
-            val schemeAddr = if (addr.startsWith("http://") || addr.startsWith("https://")) addr else "https://$addr"
-            return if (schemeAddr.endsWith("/v1")) schemeAddr else "$schemeAddr/v1"
-        }
-
-    private val apiKey: String
-        get() = MewsRepository.MINIFLUX_KEY
-
-    private fun buildMinifluxUrl(feedUrl: String): String {
-        var finalUrl = feedUrl.trim()
-        if (defineSourceType(finalUrl) == SourceType.TELEGRAM) {
-            val username = if (finalUrl.startsWith("@")) {
-                finalUrl.drop(1)
-            } else {
-                finalUrl.trimEnd('/').split("/").last().substringBefore("?")
-            }
-            if (MewsRepository.HUB_ADDRESS.isNotBlank()) {
-                val encodedKey = URLEncoder.encode(MewsRepository.SERVER_KEY, "UTF-8").replace("+", "%20")
-                val hubAddr = MewsRepository.HUB_ADDRESS.trim().removeSuffix("/")
-                val schemeHub = if (hubAddr.startsWith("http://") || hubAddr.startsWith("https://")) hubAddr else "https://$hubAddr"
-                finalUrl = "$schemeHub/telegram/channel/${username.trim()}?key=$encodedKey"
-            }
-        }
-        return finalUrl
-    }
+    private val gatewayBaseUrl: String
+        get() = GatewayAuthManager.normalizeGatewayBaseUrl(MewsRepository.GATEWAY_ADDRESS)
 
     suspend fun createFeed(feedUrl: String): Long = withContext(Dispatchers.IO) {
-        if (!isConfigured) throw RuntimeException("Miniflux address is not configured")
-        val finalUrl = buildMinifluxUrl(feedUrl)
-        val url = "$baseUrl/feeds"
+        if (!isConfigured) throw RuntimeException("Gateway address is not configured")
+        val url = "$gatewayBaseUrl/v1/feeds/add"
 
         val requestBody = SharedHttpClient.jsonParser.encodeToString(
-            MinifluxFeedCreationRequest(
-                feed_url = finalUrl,
-                category_id = 1L,
-                crawler = MewsRepository.HUB_ADDRESS.isBlank() || !finalUrl.contains(MewsRepository.HUB_ADDRESS)
-            )
+            GatewayFeedAddRequest(feed_url = feedUrl.trim())
         )
 
         val headers = mapOf(
-            "X-Auth-Token" to apiKey,
-            "Content-Type" to "application/json"
+            "Content-Type" to "application/json",
+            "Accept" to "application/json"
         )
 
         val response = httpClient.post(url, requestBody, headers)
 
         if (response.status !in 200..299 || response.error != null) {
-            throw RuntimeException("Failed to create Miniflux feed: HTTP ${response.status}. Body: ${response.body}")
+            throw RuntimeException("Failed to create feed via gateway: HTTP ${response.status}. Body: ${response.body}")
         }
 
         val creationResponse = SharedHttpClient.jsonParser.decodeFromString<MinifluxFeedCreationResponse>(response.body)
         return@withContext creationResponse.feed_id
     }
 
-    suspend fun getEntries(feedId: Long, afterTimeMs: Long, limit: Int = 500): List<MinifluxEntry> = withContext(Dispatchers.IO) {
-        if (!isConfigured) throw RuntimeException("Miniflux address is not configured")
+    suspend fun syncEntries(
+        feedUrl: String,
+        afterTimeMs: Long,
+        limit: Int = 500,
+        autoCreate: Boolean = true
+    ): List<MinifluxEntry> = withContext(Dispatchers.IO) {
+        if (!isConfigured) throw RuntimeException("Gateway address is not configured")
         val afterSeconds = afterTimeMs / 1000
-        val url = "$baseUrl/feeds/$feedId/entries?limit=$limit&published_after=$afterSeconds&direction=asc&order=published_at&_cb=${System.currentTimeMillis()}"
+        val url = "$gatewayBaseUrl/v1/feeds/sync"
+
+        val requestBody = SharedHttpClient.jsonParser.encodeToString(
+            GatewayFeedSyncRequest(
+                feed_url = feedUrl.trim(),
+                published_after = afterSeconds,
+                limit = limit,
+                auto_create = autoCreate
+            )
+        )
 
         val headers = mapOf(
-            "X-Auth-Token" to apiKey,
+            "Content-Type" to "application/json",
             "Accept" to "application/json",
             "Cache-Control" to "no-cache, no-store, must-revalidate"
         )
 
-        val response = httpClient.request(method = "GET", urlString = url, headers = headers)
+        val response = httpClient.post(url, requestBody, headers)
 
         if (response.status !in 200..299 || response.error != null) {
-            throw RuntimeException("Failed to fetch Miniflux entries: HTTP ${response.status}. Error: ${response.error?.message}")
+            throw RuntimeException("Failed to sync entries via gateway: HTTP ${response.status}. Error: ${response.error?.message ?: response.body}")
         }
 
         val entriesResponse = SharedHttpClient.jsonParser.decodeFromString<MinifluxEntriesResponse>(response.body)
         return@withContext entriesResponse.entries
-    }
-
-    suspend fun getFeedIdByUrl(feedUrl: String): Long? = withContext(Dispatchers.IO) {
-        if (!isConfigured) return@withContext null
-
-        val url = "$baseUrl/feeds?_cb=${System.currentTimeMillis()}"
-        val headers = mapOf(
-            "X-Auth-Token" to apiKey,
-            "Accept" to "application/json",
-            "Cache-Control" to "no-cache, no-store, must-revalidate"
-        )
-        val response = httpClient.request("GET", url, null, headers)
-
-        if (response.status !in 200..299) return@withContext null
-
-        @Serializable
-        data class MinifluxFeed(val id: Long, val feed_url: String)
-        val feeds = SharedHttpClient.jsonParser.decodeFromString<List<MinifluxFeed>>(response.body)
-
-        val isTg = defineSourceType(feedUrl) == SourceType.TELEGRAM
-        if (isTg) {
-            val username = when {
-                feedUrl.startsWith("@") -> feedUrl.drop(1)
-                else -> feedUrl.trimEnd('/').split("/").last().substringBefore("?")
-            }.lowercase().trim()
-
-            val foundTg = feeds.find { feed ->
-                val u = feed.feed_url.lowercase()
-                u.contains("/telegram/channel/$username") ||
-                u.contains("/s/$username") ||
-                u.trimEnd('/').endsWith("/$username")
-            }
-            if (foundTg != null) return@withContext foundTg.id
-        }
-
-        val finalUrl = buildMinifluxUrl(feedUrl)
-        var found = feeds.find { it.feed_url == finalUrl }
-
-        if (found == null && finalUrl.contains("/telegram/channel/")) {
-            val baseFinal = finalUrl.substringBefore("?")
-            found = feeds.find { it.feed_url.substringBefore("?") == baseFinal }
-        }
-
-        return@withContext found?.id
     }
 }
 
@@ -177,12 +123,8 @@ object SourceResolver {
         val avatarUrl: String? = null
     )
 
-    suspend fun resolveSourceDetails(strLink: String, enableProxy: Boolean = false): ResolvedSource? {
-        val httpClient = SharedHttpClient.createInstance(
-            MewsRepository.HUB_ADDRESS,
-            MewsRepository.SERVER_KEY,
-            enableProxy = enableProxy
-        )
+    suspend fun resolveSourceDetails(strLink: String): ResolvedSource? {
+        val httpClient = SharedHttpClient.createInstance()
 
         try {
             val rawLink = strLink.trim()

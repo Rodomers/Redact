@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="datastore" />
+        <exclude domain="sharedpref" path="mews_gateway_auth.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore" />
+        <exclude domain="sharedpref" path="mews_gateway_auth.xml" />
     </device-transfer>
 </data-extraction-rules>

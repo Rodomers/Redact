@@ -190,7 +190,7 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
         val trimmed = value.trim()
         validationJobs[index]?.cancel()
 
-        if (trimmed.isEmpty() || trimmed == _defaultApiKey || validationCache.containsKey(trimmed)) {
+        if (trimmed.isEmpty() || trimmed == _defaultApiKey || repository.isLegacyDefaultGeminiKey(trimmed) || validationCache.containsKey(trimmed)) {
             return
         }
 
@@ -206,7 +206,7 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
         val seen = mutableSetOf<String>()
         val validates = keys.map { raw ->
             val trimmed = raw.trim()
-            if (trimmed.isEmpty() || trimmed == _defaultApiKey) {
+            if (trimmed.isEmpty() || trimmed == _defaultApiKey || repository.isLegacyDefaultGeminiKey(trimmed)) {
                 false
             } else if (!seen.add(trimmed)) {
                 false
@@ -350,7 +350,10 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
 
     fun setAlarmsAllowed(value: Boolean) = viewModelScope.launch { repository.setExactAlarmsAllowed(value) }
     fun planTitlesAutoUpdate(context: Context) = viewModelScope.launch { repository.planTitlesUpdate(context) }
-    fun setProxyEnabled(value: Boolean) = viewModelScope.launch { repository.setProxyEnabled(value) }
+    fun setProxyEnabled(value: Boolean) = viewModelScope.launch {
+        validationCache.clear()
+        repository.setProxyEnabled(value)
+    }
 
     fun isApiKeyDefault(apiKey: String): Boolean {
         return apiKey == _defaultApiKey

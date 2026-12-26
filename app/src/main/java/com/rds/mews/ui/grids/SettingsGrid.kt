@@ -919,6 +919,17 @@ fun SettingsGrid(
         if (!state.defaultApiCheck) {
             add {
                 SettingsItem(
+                    text = stringResource(R.string.settings_enable_proxy),
+                    modifier = Modifier.padding(vertical = verticalArrangement)
+                ) {
+                    CustomSwitch(
+                        checked = state.proxyEnabled,
+                        onCheckedChange = { functions.setProxyEnabled(it) }
+                    )
+                }
+            }
+            add {
+                SettingsItem(
                     text = stringResource(R.string.settings_filter_topics),
                     modifier = Modifier.padding(vertical = verticalArrangement)
                 ) {

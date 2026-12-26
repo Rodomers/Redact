@@ -19,3 +19,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep JNI Gateway address provider class and native method names under R8.
+-keep class com.rds.mews.GatewayAddressProvider { *; }

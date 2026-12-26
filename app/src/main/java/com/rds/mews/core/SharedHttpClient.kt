@@ -1,24 +1,22 @@
 package com.rds.mews.core
 
+import android.content.pm.ApplicationInfo
 import android.util.Log
+import com.rds.mews.core.gateway.GatewayAuthInterceptor
+import com.rds.mews.core.gateway.GatewayAuthManager
+import com.rds.mews.core.gateway.GatewayAuthSigningInterceptor
 import com.rds.mews.repositories.MewsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Credentials
+import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.Closeable
 import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ProxySelector
-import java.net.SocketAddress
-import java.net.URI
 import java.util.concurrent.TimeUnit
-import java.util.regex.Pattern
-import kotlinx.serialization.json.Json
 
 object SharedHttpClient {
     val jsonParser = Json {
@@ -26,53 +24,61 @@ object SharedHttpClient {
         isLenient = true
     }
 
-    data class HttpResponse(
-        val status: Int,
-        val body: String,
-        val headers: Map<String, String> = emptyMap(),
-        val error: Exception? = null
-    )
+    @Volatile
+    private var cachedDebugLogging: Boolean? = null
 
-    class JdkClient(
-        private val serverIp: String,
-        private val rssHubKey: String,
-        private val enableProxy: Boolean
-    ) : Closeable {
+    private fun isDebugLoggingEnabled(): Boolean {
+        cachedDebugLogging?.let { return it }
+        if (!MewsRepository.isInitialized) return false
+        return try {
+            val debuggable = (MewsRepository.getAppContext().applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+            cachedDebugLogging = debuggable
+            debuggable
+        } catch (_: Exception) {
+            false
+        }
+    }
 
-        val okHttpClient: OkHttpClient
-        private val dnsClient = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
+    private val sharedAuthHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .build()
+    }
 
-        init {
-            val builder = OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-
-            builder.addInterceptor { chain ->
+    val sharedOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor { chain ->
                 val original = chain.request()
-                val request = original.newBuilder()
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
-                    .build()
+                val gatewayHost = GatewayAuthManager.gatewayHost(MewsRepository.GATEWAY_ADDRESS)
+                val isGatewayHost = gatewayHost.isNotBlank() &&
+                    original.url.host.equals(gatewayHost, ignoreCase = true)
 
-                val hubHost = MewsRepository.HUB_ADDRESS
-                    .trim()
-                    .removePrefix("https://")
-                    .removePrefix("http://")
-                    .substringBefore("/")
-                    .substringBefore(":")
-                val minifluxHost = MewsRepository.MINIFLUX_ADDRESS
-                    .trim()
-                    .removePrefix("https://")
-                    .removePrefix("http://")
-                    .substringBefore("/")
-                    .substringBefore(":")
+                val request = if (isGatewayHost) {
+                    original
+                } else {
+                    val reqBuilder = original.newBuilder()
+                    if (original.header("User-Agent") == null) {
+                        reqBuilder.header(
+                            "User-Agent",
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                        )
+                    }
+                    if (original.header("Accept") == null) {
+                        reqBuilder.header(
+                            "Accept",
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+                        )
+                    }
+                    reqBuilder.build()
+                }
 
-                if (request.url.scheme == "http") {
+                // Do not auto-upgrade Gateway HTTP requests to HTTPS.
+                if (request.url.scheme == "http" && !isGatewayHost) {
                     val httpsRequest = request.newBuilder()
                         .url(request.url.newBuilder().scheme("https").build())
                         .build()
@@ -90,37 +96,17 @@ object SharedHttpClient {
                     return@addInterceptor chain.proceed(request)
                 }
 
-                val isInternalHost = request.url.host.isNotBlank() &&
-                    (request.url.host.equals(hubHost, ignoreCase = true) ||
-                        request.url.host.equals(minifluxHost, ignoreCase = true))
-
-                if (request.url.scheme == "https" && isInternalHost) {
-                    try {
-                        val response = chain.proceed(request)
-                        if (response.code < 500) {
-                            return@addInterceptor response
-                        }
-                        response.close()
-                    } catch (_: IOException) {
-                    }
-                    val httpRequest = request.newBuilder()
-                        .url(request.url.newBuilder().scheme("http").build())
-                        .build()
-                    return@addInterceptor chain.proceed(httpRequest)
-                }
-
                 chain.proceed(request)
             }
-
-            builder.addInterceptor { chain ->
+            .addInterceptor(GatewayAuthInterceptor())
+            .addInterceptor { chain ->
                 val request = chain.request()
-                val urlStr = request.url.toString()
-                val logUrl = if (MewsRepository.SERVER_KEY.isNotBlank()) {
-                    urlStr.replace(MewsRepository.SERVER_KEY, "server key")
-                } else {
-                    urlStr
+                if (!isDebugLoggingEnabled()) {
+                    return@addInterceptor chain.proceed(request)
                 }
-                Log.d("API_LOG", "--> ${request.method} $logUrl")
+                val sanitizedUrl = request.url.toString()
+                    .replace(Regex("([?&]key=)[^&]+"), "$1***")
+                Log.d("API_LOG", "--> ${request.method} $sanitizedUrl")
                 try {
                     val response = chain.proceed(request)
                     Log.d("API_LOG", "<-- ${response.code} ${if (response.isSuccessful) "OK" else "FAIL"}")
@@ -130,80 +116,27 @@ object SharedHttpClient {
                     throw e
                 }
             }
+            .addNetworkInterceptor(GatewayAuthSigningInterceptor(sharedAuthHttpClient))
+            .build()
+    }
 
-//            if (enableProxy) {
-//                builder.proxySelector(object : ProxySelector() {
-//                    override fun select(uri: URI?): List<Proxy> {
-//                        return try {
-//                            val parts = serverIp.split(":")
-//                            val host = parts[0]
-//                            val port = parts.getOrNull(1)?.toIntOrNull() ?: 80
-//
-//                            val resolvedIp = resolveOverDohRecursive(host, 0) ?: host
-//
-//                            val proxyAddress = InetSocketAddress(resolvedIp, port)
-//                            listOf(Proxy(Proxy.Type.HTTP, proxyAddress))
-//                        } catch (e: Exception) {
-//                            Log.e("API_LOG", "Proxy selection failed: ${e.message}")
-//                            listOf(Proxy.NO_PROXY)
-//                        }
-//                    }
-//
-//                    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
-//                        Log.e("API_LOG", "Proxy connection failed: ${ioe?.message}")
-//                    }
-//                })
-//
-//                builder.proxyAuthenticator { _, response ->
-//                    val credential = Credentials.basic("mews", rssHubKey)
-//                    response.request.newBuilder()
-//                        .header("Proxy-Authorization", credential)
-//                        .build()
-//                }
-//            }
+    data class HttpResponse(
+        val status: Int,
+        val body: String,
+        val headers: Map<String, String> = emptyMap(),
+        val error: Exception? = null
+    )
 
-            okHttpClient = builder.build()
-        }
+    class JdkClient(
+        readTimeoutSeconds: Long = 30L
+    ) : Closeable {
 
-        private fun resolveOverDohRecursive(host: String, depth: Int): String? {
-            if (depth > 3) return null
-            if (isIpAddress(host)) return host
-
-            try {
-                val url = "https://8.8.8.8/resolve?name=$host&type=A"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/json")
-                    .build()
-
-                dnsClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return null
-                    val body = response.body.string()
-
-                    val matcher = Pattern.compile("\"data\"\\s*:\\s*\"([^\"]+)\"").matcher(body)
-                    while (matcher.find()) {
-                        val data = matcher.group(1)
-                        if (isIpAddress(data)) {
-                            Log.d("API_LOG", "DoH Resolved IP: $host -> $data")
-                            return data
-                        }
-                    }
-
-                    matcher.reset()
-                    if (matcher.find()) {
-                        val cname = matcher.group(1)
-                        Log.d("API_LOG", "DoH CNAME found: $host -> $cname, recursing...")
-                        return resolveOverDohRecursive(cname ?: "", depth + 1)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("API_LOG", "DoH Lookup failed: ${e.message}")
-            }
-            return null
-        }
-
-        private fun isIpAddress(input: String?): Boolean {
-            return input != null && Pattern.matches("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$", input)
+        val okHttpClient: OkHttpClient = if (readTimeoutSeconds == 30L) {
+            sharedOkHttpClient
+        } else {
+            sharedOkHttpClient.newBuilder()
+                .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+                .build()
         }
 
         suspend fun request(
@@ -230,27 +163,26 @@ object SharedHttpClient {
                         val responseHeaders = response.headers.toMap()
                         return@withContext HttpResponse(response.code, responseBody, responseHeaders)
                     }
-
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     return@withContext HttpResponse(status = 0, body = "", error = e)
                 }
             }
         }
 
-        suspend fun get(url: String): HttpResponse = request("GET", url)
-        suspend fun post(url: String, body: String, headers: Map<String, String>): HttpResponse = request("POST", url, body, headers)
+        suspend fun get(url: String, headers: Map<String, String> = emptyMap()): HttpResponse =
+            request("GET", url, null, headers)
+
+        suspend fun post(url: String, body: String, headers: Map<String, String> = emptyMap()): HttpResponse =
+            request("POST", url, body, headers)
 
         override fun close() {
-            try {
-                okHttpClient.dispatcher.executorService.shutdown()
-                okHttpClient.connectionPool.evictAll()
-                dnsClient.dispatcher.executorService.shutdown()
-                dnsClient.connectionPool.evictAll()
-            } catch (_: Exception) { }
+            // Shared OkHttpClient connection pool and dispatcher live for the process lifetime.
         }
     }
 
-    fun createInstance(serverIp: String, rssHubKey: String, enableProxy: Boolean = false): JdkClient {
-        return JdkClient(serverIp, rssHubKey, enableProxy)
+    fun createInstance(readTimeoutSeconds: Long = 30L): JdkClient {
+        return JdkClient(readTimeoutSeconds = readTimeoutSeconds)
     }
 }

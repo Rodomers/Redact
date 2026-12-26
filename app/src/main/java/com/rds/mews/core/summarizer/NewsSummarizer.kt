@@ -2298,8 +2298,7 @@ class NewsSummarizer(private val llm: LLMClient) {
 
     object ResponseParser {
         suspend fun parseExtractionResponse(response: String, batch: List<Message>): List<Topics> = coroutineScope {
-            val llmParser = LLMClient()
-            val (jsonArray, _) = llmParser.safeParseJsonArray(response)
+            val (jsonArray, _) = LLMClient.safeParseJsonArray(response)
             val extractedEntities = Collections.synchronizedMap(mutableMapOf<String, MutableList<String>>())
             val validWordCounts = ConcurrentHashMap<String, Double>()
 

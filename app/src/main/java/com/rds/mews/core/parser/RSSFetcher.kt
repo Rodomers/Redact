@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import com.rds.mews.core.SharedHttpClient
 import com.rds.mews.core.TelegramRssClient
+import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.core.media.MediaUrlExtractor
 import com.rds.mews.database.main.SourceEntity
 import com.rds.mews.localcore.SourceType
@@ -24,16 +25,14 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.time.Duration.Companion.milliseconds
 
-class RssFetcher(
-    private val enableProxy: Boolean = false
-) {
-    private val httpClient = SharedHttpClient.createInstance(MewsRepository.HUB_ADDRESS, MewsRepository.SERVER_KEY, enableProxy = false)
+class RssFetcher {
+    private val httpClient = SharedHttpClient.createInstance()
     private val minifluxClient = MinifluxClient(httpClient)
 
     suspend fun fetchAndStoreAll(messAliveTime: Long = 0L, maxTimeHours: Int = 168): FetchResult {
-        MewsRepository.checkServersHealth()
-        val isParserHealthy = MewsRepository.checkParserHealth()
-        val isHubHealthy = MewsRepository.checkHubHealth()
+        val gatewayHealth = MewsRepository.checkGatewayHealthStatus()
+        val isParserHealthy = gatewayHealth.isMinifluxHealthy
+        val isHubHealthy = gatewayHealth.isRssHubHealthy
 
         val sourceList = try {
             MewsRepository.getAllSourceEntities()
@@ -58,10 +57,7 @@ class RssFetcher(
 
             if (isParserHealthy) {
                 try {
-                    val feedId = minifluxClient.getFeedIdByUrl(source.feedUrl)
-                        ?: throw RuntimeException("Feed ID not found in Miniflux")
-
-                    val entries = minifluxClient.getEntries(feedId, source.lastSyncTime, 500)
+                    val entries = minifluxClient.syncEntries(source.feedUrl, source.lastSyncTime, 500)
 
                     var minifluxProcessed = false
                     if (entries.isNotEmpty()) {
@@ -109,7 +105,7 @@ class RssFetcher(
 
                     if (isTelegram) {
                         try {
-                            val synced = TelegramRssClient(enableProxy).auditAndSyncFeed(source, entries, source.lastSyncTime)
+                            val synced = TelegramRssClient().auditAndSyncFeed(source, minifluxClient, source.lastSyncTime)
                             if (synced) minifluxProcessed = true
                         } catch (_: Exception) {}
                     }
@@ -128,7 +124,7 @@ class RssFetcher(
                 }
             }
 
-            if (!processedSuccessfully && isHubHealthy && MewsRepository.HUB_ADDRESS.isNotBlank()) {
+            if (!processedSuccessfully && isHubHealthy && MewsRepository.GATEWAY_ADDRESS.isNotBlank()) {
                 try {
                     var fetchUrl = source.feedUrl
 
@@ -197,7 +193,7 @@ class RssFetcher(
             if (!processedSuccessfully) {
                 try {
                     if (isTelegram) {
-                        val fallbackEntries = TelegramRssClient(enableProxy).buildRss(source.feedUrl, source.id, source.lastSyncTime)
+                        val fallbackEntries = TelegramRssClient().buildRss(source.feedUrl, source.id, source.lastSyncTime)
                         if (fallbackEntries.isNotEmpty()) {
                             for (entry in fallbackEntries) {
                                 val parsedDate = parseIsoDate(entry.published_at)
@@ -350,7 +346,7 @@ class RssFetcher(
         } catch (e: Exception) {
             if (SourceType.fromId(source.sourceType) == SourceType.TELEGRAM) {
                 val syncCutoff = if (cursorTimeMs > 0L) cursorTimeMs else source.lastSyncTime
-                val fallbackEntries = TelegramRssClient(enableProxy).buildRss(source.feedUrl, source.id, syncCutoff)
+                val fallbackEntries = TelegramRssClient().buildRss(source.feedUrl, source.id, syncCutoff)
                 return fallbackEntries.filter { entry ->
                     try {
                         val zdt = ZonedDateTime.parse(entry.published_at, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
@@ -579,12 +575,11 @@ object HtmlExtractorFallback {
 }
 
 fun buildTelegramRssUrl(rawUsername: String, limit: Int = 500): String {
-    if (MewsRepository.HUB_ADDRESS.isBlank()) return ""
+    val gatewayBase = GatewayAuthManager.normalizeGatewayBaseUrl(MewsRepository.GATEWAY_ADDRESS)
+    if (gatewayBase.isBlank()) return ""
     val cleanUsername = when {
         rawUsername.startsWith("@") -> rawUsername.drop(1)
         else -> rawUsername.trimEnd('/').split("/").last().substringBefore("?")
     }.trim()
-    val hubAddr = MewsRepository.HUB_ADDRESS.trim().removeSuffix("/")
-    val schemeHub = if (hubAddr.startsWith("http://") || hubAddr.startsWith("https://")) hubAddr else "https://$hubAddr"
-    return "$schemeHub/telegram/channel/$cleanUsername?limit=$limit&key=${MewsRepository.SERVER_KEY}"
+    return "$gatewayBase/v1/rsshub/telegram/$cleanUsername?limit=$limit"
 }

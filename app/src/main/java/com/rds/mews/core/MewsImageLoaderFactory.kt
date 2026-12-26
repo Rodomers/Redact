@@ -23,16 +23,11 @@ class MewsImageLoaderFactory(
 
     override fun newImageLoader(): ImageLoader {
         MediaCacheManager.performStartupCleanup(context)
-        val enableProxy = if (MewsRepository.isInitialized) MewsRepository.proxyEnabled.value else false
         val diskCacheLimitBytes = maxDiskCacheBytes
             ?: if (MewsRepository.isInitialized) MewsRepository.imageCacheSize.value.bytes else CacheSizeOption.MB_100.bytes
         appliedDiskCacheBytes = diskCacheLimitBytes
 
-        val httpClient = SharedHttpClient.createInstance(
-            serverIp = MewsRepository.HUB_ADDRESS,
-            rssHubKey = MewsRepository.SERVER_KEY,
-            enableProxy = enableProxy
-        ).okHttpClient.newBuilder()
+        val httpClient = SharedHttpClient.sharedOkHttpClient.newBuilder()
             .dispatcher(okhttp3.Dispatcher().apply {
                 maxRequests = 128
                 maxRequestsPerHost = 32

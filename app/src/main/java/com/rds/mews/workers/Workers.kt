@@ -46,8 +46,7 @@ class RssUpdateWorker(
         if (!MewsRepository.isInitialized) return Result.retry()
 
         val sources = inputData.getBoolean(KEY_SOURCES, false)
-        val enableProxy = MewsRepository.proxyEnabled.first()
-        val fetcher = RssFetcher(enableProxy)
+        val fetcher = RssFetcher()
         val titlesPeriod = MewsRepository.titlesPeriod.first().num ?: 0L
 
         return try {
@@ -75,26 +74,25 @@ class ParserWorker(
 
         return try {
             withContext(Dispatchers.IO) {
-                val enableProxy = MewsRepository.proxyEnabled.first()
-                val httpClient = SharedHttpClient.createInstance(
-                    MewsRepository.HUB_ADDRESS,
-                    MewsRepository.SERVER_KEY,
-                    enableProxy
-                )
-                val minifluxClient = MinifluxClient(httpClient)
-                val sourcesQueue = MewsRepository.getSourcesQueue()
+                val httpClient = SharedHttpClient.createInstance()
+                try {
+                    val minifluxClient = MinifluxClient(httpClient)
+                    val sourcesQueue = MewsRepository.getSourcesQueue()
 
-                val semaphore = Semaphore(4)
-                coroutineScope {
-                    sourcesQueue
-                        .filter { it.errCount < MewsRepository.MAX_SOURCE_ERRORS && System.currentTimeMillis() - it.lastSyncTime > 1_800_000 }
-                        .map { source ->
-                            async(Dispatchers.IO) {
-                                semaphore.withPermit {
-                                    processSource(source, minifluxClient, enableProxy)
+                    val semaphore = Semaphore(4)
+                    coroutineScope {
+                        sourcesQueue
+                            .filter { it.errCount < MewsRepository.MAX_SOURCE_ERRORS && System.currentTimeMillis() - it.lastSyncTime > 1_800_000 }
+                            .map { source ->
+                                async(Dispatchers.IO) {
+                                    semaphore.withPermit {
+                                        processSource(source, minifluxClient)
+                                    }
                                 }
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                    }
+                } finally {
+                    httpClient.close()
                 }
 
                 MewsRepository.messageTimeKill(864000L)
@@ -116,21 +114,11 @@ class ParserWorker(
 
     private suspend fun processSource(
         source: SourceEntity,
-        minifluxClient: MinifluxClient,
-        enableProxy: Boolean
+        minifluxClient: MinifluxClient
     ) {
         try {
             val cursorTimeMs = maxOf(source.lastSyncTime, System.currentTimeMillis() - 864000000L)
-
-            var serverFeedId: Long? = null
-            try {
-                serverFeedId = minifluxClient.getFeedIdByUrl(source.feedUrl)
-                    ?: minifluxClient.createFeed(source.feedUrl)
-            } catch (e: Exception) {
-                Log.w("ParserWorker", "Failed to init Miniflux feed for ${source.id}", e)
-            }
-
-            val entries = fetchEntriesWithFallback(source, serverFeedId, cursorTimeMs, minifluxClient, enableProxy)
+            val entries = fetchEntriesWithFallback(source, cursorTimeMs, minifluxClient)
 
             if (entries.isEmpty()) {
                 MewsRepository.resetErrorCount(source.id)
@@ -346,23 +334,21 @@ class ParserWorker(
 
     private suspend fun fetchEntriesWithFallback(
         source: SourceEntity,
-        serverFeedId: Long?,
         cursorTimeMs: Long,
-        minifluxClient: MinifluxClient,
-        enableProxy: Boolean
+        minifluxClient: MinifluxClient
     ): List<MinifluxEntry> {
-        if (serverFeedId != null) {
+        if (minifluxClient.isConfigured) {
             try {
-                val entries = minifluxClient.getEntries(serverFeedId, cursorTimeMs, limit = 500)
+                val entries = minifluxClient.syncEntries(source.feedUrl, cursorTimeMs, limit = 500, autoCreate = true)
                 if (entries.isNotEmpty()) {
                     return entries
                 }
             } catch (e: Exception) {
-                Log.w("ParserWorker", "Miniflux failed, falling back to RSS for ${source.id}", e)
+                Log.w("ParserWorker", "Gateway Miniflux sync failed, falling back to RSS for ${source.id}", e)
             }
         }
 
-        return RssFetcher(enableProxy).fetchSingleSourceAsMinifluxEntries(source, cursorTimeMs)
+        return RssFetcher().fetchSingleSourceAsMinifluxEntries(source, cursorTimeMs)
     }
 
     private fun parseDate(dateStr: String): Long? {

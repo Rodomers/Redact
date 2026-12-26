@@ -4,6 +4,20 @@ interface ApiKeyProvider {
     fun getKey(): String
 }
 
+class GatewayAddressProvider : ApiKeyProvider {
+    companion object {
+        init { System.loadLibrary("mews-lib") }
+    }
+
+    private external fun getGatewayAddress(): String
+
+    override fun getKey(): String = getGatewayAddress()
+}
+
+/*
+ * Legacy providers moved to server-side Gateway (.env).
+ * Kept commented out temporarily during migration testing.
+ *
 class GeminiApiKeyProvider: ApiKeyProvider {
     companion object {
         init { System.loadLibrary("mews-lib") }
@@ -63,3 +77,4 @@ class MinifluxAddressProvider: ApiKeyProvider {
 
     override fun getKey(): String = getMinifluxAddress()
 }
+*/

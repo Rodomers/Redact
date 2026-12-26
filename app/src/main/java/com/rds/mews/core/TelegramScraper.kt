@@ -1,6 +1,7 @@
 package com.rds.mews.core
 
 import android.util.Log
+import com.rds.mews.core.parser.MinifluxClient
 import com.rds.mews.core.parser.MinifluxEntry
 import com.rds.mews.database.main.SourceEntity
 import com.rds.mews.localcore.TooltipOptions
@@ -11,7 +12,7 @@ import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import java.util.UUID
 
-class TelegramRssClient(private val enableProxy: Boolean = false) {
+class TelegramRssClient {
 
     data class RssItem(
         val title: String,
@@ -131,11 +132,7 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         while (attempt < maxAttempts) {
             attempt++
             try {
-                SharedHttpClient.createInstance(
-                    MewsRepository.HUB_ADDRESS,
-                    MewsRepository.SERVER_KEY,
-                    enableProxy
-                ).use { httpClient ->
+                SharedHttpClient.createInstance().use { httpClient ->
                     val response = httpClient.get(url)
                     if (response.status in 200..299 && response.body.isNotBlank()) {
                         return@withContext response.body
@@ -170,12 +167,9 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         }
     }
 
-    /**
-     * Выполняет аудит отставания серверной ленты Miniflux от Telegram (более 2ч и пропуск >40% постов).
-     */
     suspend fun auditAndSyncFeed(
         source: SourceEntity,
-        minifluxEntries: List<MinifluxEntry>,
+        minifluxClient: MinifluxClient,
         sinceTimeMs: Long
     ): Boolean = withContext(Dispatchers.IO) {
         val channelUrl = source.feedUrl.ifBlank { source.websiteUrl }
@@ -189,35 +183,43 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
 
         if (localTimes.isEmpty()) return@withContext false
 
-        val (latestLocalTime, _) = localTimes.first()
-        val latestMinifluxTime = minifluxEntries.maxOfOrNull { entry ->
+        val twoHoursMs = 2 * 3600_000L
+        val windowItems = localTimes.take(10)
+        val (latestLocalTime, _) = windowItems.first()
+        val oldestLocalTime = windowItems.last().first
+        val auditAfterMs = (minOf(oldestLocalTime, latestLocalTime - twoHoursMs) - 60_000L).coerceAtLeast(0L)
+
+        val auditEntries = minifluxClient.syncEntries(
+            feedUrl = source.feedUrl,
+            afterTimeMs = auditAfterMs,
+            limit = 500,
+            autoCreate = false
+        )
+
+        val latestMinifluxTime = auditEntries.maxOfOrNull { entry ->
             parseIsoDate(entry.published_at)
         } ?: 0L
 
-        val twoHoursMs = 2 * 3600_000L
         if (latestLocalTime - latestMinifluxTime > twoHoursMs) {
-            val windowItems = localTimes.take(20)
-            if (windowItems.isNotEmpty()) {
-                val minifluxLinks = minifluxEntries.map { it.url }.toSet()
-                val missingCount = windowItems.count { (_, item) -> !minifluxLinks.contains(item.link) }
-                val missingRatio = missingCount.toFloat() / windowItems.size.toFloat()
+            val minifluxLinks = auditEntries.map { it.url }.toSet()
+            val missingCount = windowItems.count { (_, item) -> !minifluxLinks.contains(item.link) }
+            val missingRatio = missingCount.toFloat() / windowItems.size.toFloat()
 
-                if (missingRatio >= 0.40f) {
-                    MewsRepository.setTooltipState(TooltipOptions.ServerFeedLag(source.originalName))
+            if (missingRatio >= 0.40f) {
+                MewsRepository.setTooltipState(TooltipOptions.ServerFeedLag(source.originalName))
 
-                    for ((pubTime, item) in windowItems) {
-                        if (pubTime >= sinceTimeMs && !minifluxLinks.contains(item.link)) {
-                            MewsRepository.addMessage(
-                                sourceId = source.id,
-                                messageTime = pubTime,
-                                link = item.link,
-                                messageText = item.description,
-                                title = item.title
-                            )
-                        }
+                for ((pubTime, item) in windowItems) {
+                    if (pubTime >= sinceTimeMs && !minifluxLinks.contains(item.link)) {
+                        MewsRepository.addMessage(
+                            sourceId = source.id,
+                            messageTime = pubTime,
+                            link = item.link,
+                            messageText = item.description,
+                            title = item.title
+                        )
                     }
-                    return@withContext true
                 }
+                return@withContext true
             }
         }
         return@withContext false
@@ -231,11 +233,7 @@ class TelegramRssClient(private val enableProxy: Boolean = false) {
         }
 
         try {
-            SharedHttpClient.createInstance(
-                MewsRepository.HUB_ADDRESS,
-                MewsRepository.SERVER_KEY,
-                enableProxy
-            ).use { httpClient ->
+            SharedHttpClient.createInstance().use { httpClient ->
                 val response = httpClient.get(embedUrl)
                 if (response.status !in 200..299) return@withContext emptyList()
 
