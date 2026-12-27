@@ -1,52 +1,53 @@
 package com.rds.mews.core.summarizer
 
+import com.rds.mews.core.config.DynamicModelBatchConfig
+import com.rds.mews.core.config.RemoteConfigManager
+import com.rds.mews.core.config.RemoteSummarizerConfig
 import com.rds.mews.core.text.TokenEstimator
-import com.rds.mews.localcore.GeminiModelOption
-import com.rds.mews.localcore.ModelBatchConfig
 import com.rds.mews.repositories.MewsRepository
 import kotlin.math.max
 import kotlin.math.sqrt
 
-enum class BatchMode(
-    val maxItems: Int,
-    val maxTokens: Int = 150000
-) {
-    RAW_ITEMS(60),
-    SMART_MERGE(60),
-    BLITZ_TOPICS(20),
-    BASE_TOPICS(10)
+enum class BatchMode {
+    RAW_ITEMS,
+    SMART_MERGE,
+    BLITZ_TOPICS,
+    BASE_TOPICS;
+
+    fun maxItems(cfg: RemoteSummarizerConfig = RemoteConfigManager.current.summarizer): Int = when (this) {
+        RAW_ITEMS -> cfg.batchRawMaxItems
+        SMART_MERGE -> cfg.batchSmartMergeMaxItems
+        BLITZ_TOPICS -> cfg.batchBlitzMaxItems
+        BASE_TOPICS -> cfg.batchBaseMaxItems
+    }
 }
 
 class BatchController {
     private var consecutiveFailures: Int = 0
     private var successfulBatchesCount: Int = 0
 
-    companion object {
-        private const val REFERENCE_NEWS_CHAR_LENGTH = 1000
-        private const val MAX_K = 1.5
-        private const val MIN_K = 0.5
-    }
-
     fun <T> buildBatches(
         items: List<T>,
-        model: GeminiModelOption,
+        modelId: String,
         isProbeFlag: Boolean = false,
         textExtractor: (T) -> String,
         batchMode: BatchMode
     ): List<List<T>> {
         if (items.isEmpty()) return emptyList()
 
-        val modelConfig = MewsRepository.modelBatchInfo.value.find { it.model == model } ?: ModelBatchConfig(model)
+        val modelConfig = MewsRepository.getDynamicModelBatchConfig(modelId)
+        val summarizerCfg = RemoteConfigManager.current.summarizer
+        val refCharLength = summarizerCfg.batchReferenceCharLength
 
         val resultBatches = mutableListOf<List<T>>()
         if (batchMode == BatchMode.RAW_ITEMS) {
-            val shortItems = items.filter { textExtractor(it).length <= 1000 }.sortedBy { textExtractor(it).length }
-            val longItems = items.filter { textExtractor(it).length > 1000 }.sortedBy { textExtractor(it).length }
+            val shortItems = items.filter { textExtractor(it).length <= refCharLength }.sortedBy { textExtractor(it).length }
+            val longItems = items.filter { textExtractor(it).length > refCharLength }.sortedBy { textExtractor(it).length }
 
-            resultBatches.addAll(processGroup(shortItems, modelConfig, isProbeFlag, textExtractor))
-            resultBatches.addAll(processGroup(longItems, modelConfig, isProbeFlag, textExtractor))
+            resultBatches.addAll(processGroup(shortItems, modelConfig, summarizerCfg, isProbeFlag, textExtractor))
+            resultBatches.addAll(processGroup(longItems, modelConfig, summarizerCfg, isProbeFlag, textExtractor))
         } else {
-            resultBatches.addAll(processGroup(items, modelConfig, isProbeFlag, textExtractor, batchMode))
+            resultBatches.addAll(processGroup(items, modelConfig, summarizerCfg, isProbeFlag, textExtractor, batchMode))
         }
 
         return resultBatches
@@ -54,20 +55,26 @@ class BatchController {
 
     private fun <T> processGroup(
         items: List<T>,
-        config: ModelBatchConfig,
+        config: DynamicModelBatchConfig,
+        summarizerCfg: RemoteSummarizerConfig,
         isProbeFlag: Boolean,
         textExtractor: (T) -> String,
         batchMode: BatchMode = BatchMode.RAW_ITEMS
     ): List<List<T>> {
+        val maxK = summarizerCfg.batchMaxK
+        val refCharLength = summarizerCfg.batchReferenceCharLength
+        val modeMaxTokens = summarizerCfg.batchMaxTokens
+        val modeMaxItems = batchMode.maxItems(summarizerCfg)
+
         val batches = mutableListOf<List<T>>()
         var currentBatch = mutableListOf<T>()
         var currentBatchTokens = 0
         var currentBatchCharSum = 0
 
-        val effectiveSafetyTokens = if (isProbeFlag) (config.kSafeTokens * 1.15).coerceAtMost(MAX_K) else config.kSafeTokens
-        val effectiveSafetyMessages = if (isProbeFlag) (config.kSafeMessages * 1.15).coerceAtMost(MAX_K) else config.kSafeMessages
-        val effectiveSafetyBlitz = if (isProbeFlag) (config.kSafeBlitz * 1.15).coerceAtMost(MAX_K) else config.kSafeBlitz
-        val effectiveSafetyTopics = if (isProbeFlag) (config.kSafeTopics * 1.15).coerceAtMost(MAX_K) else config.kSafeTopics
+        val effectiveSafetyTokens = if (isProbeFlag) (config.kSafeTokens * 1.15).coerceAtMost(maxK) else config.kSafeTokens
+        val effectiveSafetyMessages = if (isProbeFlag) (config.kSafeMessages * 1.15).coerceAtMost(maxK) else config.kSafeMessages
+        val effectiveSafetyBlitz = if (isProbeFlag) (config.kSafeBlitz * 1.15).coerceAtMost(maxK) else config.kSafeBlitz
+        val effectiveSafetyTopics = if (isProbeFlag) (config.kSafeTopics * 1.15).coerceAtMost(maxK) else config.kSafeTopics
 
         for (item in items) {
             val text = textExtractor(item)
@@ -81,15 +88,15 @@ class BatchController {
             val newCount = currentBatch.size + 1
             val avgLen = (newCharSum.toDouble() / newCount).coerceAtLeast(1.0)
 
-            val kScale = sqrt(REFERENCE_NEWS_CHAR_LENGTH.toDouble() / avgLen)
+            val kScale = sqrt(refCharLength.toDouble() / avgLen)
 
-            val dynamicTokenLimit = (batchMode.maxTokens * kScale * effectiveSafetyTokens).toInt()
+            val dynamicTokenLimit = (modeMaxTokens * kScale * effectiveSafetyTokens).toInt()
             val multiplier = when (batchMode) {
                 BatchMode.RAW_ITEMS, BatchMode.SMART_MERGE -> effectiveSafetyMessages
                 BatchMode.BLITZ_TOPICS -> effectiveSafetyBlitz
                 BatchMode.BASE_TOPICS -> effectiveSafetyTopics
             }
-            val dynamicMaxCount = (batchMode.maxItems * multiplier).toInt()
+            val dynamicMaxCount = (modeMaxItems * multiplier).toInt().coerceAtLeast(1)
 
             if (((currentBatchTokens + itemTokens) > dynamicTokenLimit || currentBatch.size >= dynamicMaxCount) && currentBatch.isNotEmpty()) {
                 batches.add(currentBatch)
@@ -111,12 +118,13 @@ class BatchController {
     }
 
     @Synchronized
-    fun onBatchSuccess(model: GeminiModelOption, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean) {
+    fun onBatchSuccess(modelId: String, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean) {
         val additional = if (isProbe) 0.15 else 0.02
+        val maxK = RemoteConfigManager.current.summarizer.batchMaxK
 
         consecutiveFailures = 0
         successfulBatchesCount++
-        MewsRepository.modifyModelBatchConfig(model) { currentConfig ->
+        MewsRepository.modifyDynamicModelBatchConfig(modelId) { currentConfig ->
             var updatedTokensSafety = currentConfig.kSafeTokens
             var updatedMessagesSafety = currentConfig.kSafeMessages
             var updatedBlitzSafety = currentConfig.kSafeBlitz
@@ -132,10 +140,10 @@ class BatchController {
                 BatchMode.BASE_TOPICS -> updatedTopicsSafety += additional
             }
             currentConfig.copy(
-                kSafeTokens = updatedTokensSafety.coerceAtMost(MAX_K),
-                kSafeMessages = updatedMessagesSafety.coerceAtMost(MAX_K),
-                kSafeBlitz = updatedBlitzSafety.coerceAtMost(MAX_K),
-                kSafeTopics = updatedTopicsSafety.coerceAtMost(MAX_K),
+                kSafeTokens = updatedTokensSafety.coerceAtMost(maxK),
+                kSafeMessages = updatedMessagesSafety.coerceAtMost(maxK),
+                kSafeBlitz = updatedBlitzSafety.coerceAtMost(maxK),
+                kSafeTopics = updatedTopicsSafety.coerceAtMost(maxK),
                 successTokensCount = currentConfig.successTokensCount + 1,
                 successMessagesCount = currentConfig.successMessagesCount + 1
             )
@@ -143,17 +151,18 @@ class BatchController {
     }
 
     @Synchronized
-    fun onBatchFailure(model: GeminiModelOption, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean, savedRatio: Double = 0.0) {
+    fun onBatchFailure(modelId: String, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean, savedRatio: Double = 0.0) {
         if (isProbe) return
 
+        val minK = RemoteConfigManager.current.summarizer.batchMinK
         consecutiveFailures++
         if (consecutiveFailures >= 2) {
-            MewsRepository.modifyModelBatchConfig(model) { currentConfig ->
+            MewsRepository.modifyDynamicModelBatchConfig(modelId) { currentConfig ->
                 var targetDecreaseMessages: Double = currentConfig.kSafeMessages
                 var targetDecreaseTokens: Double = currentConfig.kSafeTokens
                 var targetDecreaseBlitz: Double = currentConfig.kSafeBlitz
                 var targetDecreaseTopics: Double = currentConfig.kSafeTopics
-                val multiplier = if (savedRatio in MIN_K..1.0) savedRatio else 0.7
+                val multiplier = if (savedRatio in minK..1.0) savedRatio else 0.7
 
                 when (batchMode) {
                     BatchMode.RAW_ITEMS, BatchMode.SMART_MERGE -> {
@@ -168,17 +177,11 @@ class BatchController {
                     BatchMode.BASE_TOPICS -> targetDecreaseTopics *= multiplier
                 }
 
-
-                val updatedTokensSafety = targetDecreaseTokens.coerceAtLeast(MIN_K)
-                val updatedMessagesSafety = targetDecreaseMessages.coerceAtLeast(MIN_K)
-                val updatedBlitzSafety = targetDecreaseBlitz.coerceAtLeast(MIN_K)
-                val updatedTopicSafety = targetDecreaseTopics.coerceAtLeast(MIN_K)
-
                 currentConfig.copy(
-                    kSafeTokens = updatedTokensSafety,
-                    kSafeMessages = updatedMessagesSafety,
-                    kSafeBlitz = updatedBlitzSafety,
-                    kSafeTopics = updatedTopicSafety
+                    kSafeTokens = targetDecreaseTokens.coerceAtLeast(minK),
+                    kSafeMessages = targetDecreaseMessages.coerceAtLeast(minK),
+                    kSafeBlitz = targetDecreaseBlitz.coerceAtLeast(minK),
+                    kSafeTopics = targetDecreaseTopics.coerceAtLeast(minK)
                 )
             }
             consecutiveFailures = 0

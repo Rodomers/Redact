@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import com.rds.mews.core.SharedHttpClient
 import com.rds.mews.core.TelegramRssClient
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.core.media.MediaUrlExtractor
 import com.rds.mews.database.main.SourceEntity
@@ -30,6 +31,10 @@ class RssFetcher {
     private val minifluxClient = MinifluxClient(httpClient)
 
     suspend fun fetchAndStoreAll(messAliveTime: Long = 0L, maxTimeHours: Int = 168): FetchResult {
+        RemoteConfigManager.refresh(force = false)
+        val remoteCfg = RemoteConfigManager.current
+        val parserCfg = remoteCfg.parser
+
         val gatewayHealth = MewsRepository.checkGatewayHealthStatus()
         val isParserHealthy = gatewayHealth.isMinifluxHealthy
         val isHubHealthy = gatewayHealth.isRssHubHealthy
@@ -57,7 +62,7 @@ class RssFetcher {
 
             if (isParserHealthy) {
                 try {
-                    val entries = minifluxClient.syncEntries(source.feedUrl, source.lastSyncTime, 500)
+                    val entries = minifluxClient.syncEntries(source.feedUrl, source.lastSyncTime, parserCfg.syncLimit)
 
                     var minifluxProcessed = false
                     if (entries.isNotEmpty()) {
@@ -78,7 +83,7 @@ class RssFetcher {
                                 mediaUrls.addAll(MediaUrlExtractor.extractMediaFromHtml(entry.content, entry.url))
                             }
 
-                            val needFullText = text.length < 300
+                            val needFullText = text.length < parserCfg.fallbackMinTextLen
                             val needMedia = mediaUrls.isEmpty()
 
                             if (needFullText || needMedia) {
@@ -103,7 +108,7 @@ class RssFetcher {
                         minifluxProcessed = true
                     }
 
-                    if (isTelegram) {
+                    if (isTelegram && remoteCfg.flags.auditEnabled) {
                         try {
                             val synced = TelegramRssClient().auditAndSyncFeed(source, minifluxClient, source.lastSyncTime)
                             if (synced) minifluxProcessed = true
@@ -129,7 +134,7 @@ class RssFetcher {
                     var fetchUrl = source.feedUrl
 
                     if (isTelegram) {
-                        fetchUrl = buildTelegramRssUrl(source.feedUrl, limit = 500)
+                        fetchUrl = buildTelegramRssUrl(source.feedUrl, limit = parserCfg.syncLimit)
                         val lastUpdated = source.lastSyncTime
                         if (lastUpdated > 0L) {
                             val delta = (System.currentTimeMillis() - lastUpdated) / 1000
@@ -156,7 +161,7 @@ class RssFetcher {
                                 var text = buildMessageText(item)
                                 val mediaUrls = item.mediaUrls.toMutableSet()
 
-                                val needFullText = text.length < 300
+                                val needFullText = text.length < parserCfg.fallbackMinTextLen
                                 val needMedia = mediaUrls.isEmpty()
 
                                 if (needFullText || needMedia) {
@@ -234,7 +239,7 @@ class RssFetcher {
                                 var text = buildMessageText(item)
                                 val mediaUrls = item.mediaUrls.toMutableSet()
 
-                                val needFullText = text.length < 300
+                                val needFullText = text.length < parserCfg.fallbackMinTextLen
                                 val needMedia = mediaUrls.isEmpty()
 
                                 if (needFullText || needMedia) {
@@ -267,12 +272,13 @@ class RssFetcher {
             }
         }
 
-        MewsRepository.messageTimeKill(864000)
+        MewsRepository.messageTimeKill(parserCfg.messageTtlSec)
 
         return FetchResult(feedsProcessed, itemsAdded, itemsSkipped, feedsNotModified, errors)
     }
 
     suspend fun fetchSingleSourceAsMinifluxEntries(source: SourceEntity, cursorTimeMs: Long, maxTimeHours: Int = 168): List<MinifluxEntry> {
+        val parserCfg = RemoteConfigManager.current.parser
         val currentTime = System.currentTimeMillis()
         val lastUpdated = source.lastSyncTime
 
@@ -285,7 +291,7 @@ class RssFetcher {
 
         try {
             if (SourceType.fromId(source.sourceType) == SourceType.TELEGRAM) {
-                fetchUrl = buildTelegramRssUrl(source.feedUrl, limit = 500)
+                fetchUrl = buildTelegramRssUrl(source.feedUrl, limit = parserCfg.syncLimit)
                 if (fetchUrl.isBlank()) {
                     throw RuntimeException("RSSHub server address not configured")
                 }
@@ -326,7 +332,7 @@ class RssFetcher {
                 val link = item.link ?: return@mapNotNull null
 
                 var text = buildMessageText(item)
-                if (text.length < 300) {
+                if (text.length < parserCfg.fallbackMinTextLen) {
                     val pageDetails = HtmlExtractorFallback.fetchPageDetails(MewsRepository.getAppContext(), link, httpClient)
                     if (pageDetails?.text?.isNotBlank() == true) {
                         text = "${item.title ?: ""}\n\n${pageDetails.text}".trim()

@@ -1,6 +1,7 @@
 package com.rds.mews.core.summarizer
 
 import android.util.Log
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.database.main.TitleEntity
 import com.rds.mews.localcore.Message
 import com.rds.mews.localcore.SummarizationResult
@@ -99,37 +100,37 @@ class NewsSummarizer(private val llm: LLMClient) {
     )
 
     companion object {
-        const val MATCH_RATE = 0.45f
-        const val DEDUP_KEYWORD_WEIGHT = 1.0
-        const val DEDUP_TITLE_WEIGHT = 3.0
-        const val DEDUP_SUMMARY_WEIGHT = 2.0
-        const val DEDUP_ENTITY_WEIGHT = 2.0
+        val MATCH_RATE: Float get() = RemoteConfigManager.current.summarizer.matchRate
+        val DEDUP_KEYWORD_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.dedupKeywordWeight
+        val DEDUP_TITLE_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.dedupTitleWeight
+        val DEDUP_SUMMARY_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.dedupSummaryWeight
+        val DEDUP_ENTITY_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.dedupEntityWeight
 
-        const val DEDUP_MIN_KW_SCORE = 0.20
-        const val DEDUP_MIN_KW_MATCHES = 2
-        const val DEDUP_MIN_TITLE_THRESHOLD = 0.40f
+        val DEDUP_MIN_KW_SCORE: Double get() = RemoteConfigManager.current.summarizer.dedupMinKwScore
+        val DEDUP_MIN_KW_MATCHES: Int get() = RemoteConfigManager.current.summarizer.dedupMinKwMatches
+        val DEDUP_MIN_TITLE_THRESHOLD: Float get() = RemoteConfigManager.current.summarizer.dedupMinTitleThreshold
 
-        const val DEDUP_AUTO_MATCH_TITLE_HIGH = 0.80
-        const val DEDUP_AUTO_MATCH_KW_MID = 0.5
-        const val DEDUP_AUTO_MATCH_SUMMARY_HIGH = 0.75
+        val DEDUP_AUTO_MATCH_TITLE_HIGH: Double get() = RemoteConfigManager.current.summarizer.dedupAutoMatchTitleHigh
+        val DEDUP_AUTO_MATCH_KW_MID: Double get() = RemoteConfigManager.current.summarizer.dedupAutoMatchKwMid
+        val DEDUP_AUTO_MATCH_SUMMARY_HIGH: Double get() = RemoteConfigManager.current.summarizer.dedupAutoMatchSummaryHigh
 
-        const val RANK_LENGTH_WEIGHT = 0.20
-        const val RANK_VOLUME_WEIGHT = 0.45
-        const val RANK_LLM_WEIGHT = 0.25
-        const val RANK_BURST_SHARE = 0.10
-        const val RANK_BURST_WEIGHT = 1.5
-        private const val RANK_MSG_CHAR_CAP = 1500
+        val RANK_LENGTH_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.rankLengthWeight
+        val RANK_VOLUME_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.rankVolumeWeight
+        val RANK_LLM_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.rankLlmWeight
+        val RANK_BURST_SHARE: Double get() = RemoteConfigManager.current.summarizer.rankBurstShare
+        val RANK_BURST_WEIGHT: Double get() = RemoteConfigManager.current.summarizer.rankBurstWeight
+        private val RANK_MSG_CHAR_CAP: Int get() = RemoteConfigManager.current.summarizer.rankMsgCharCap
 
-        private const val PRE_MERGE_MIN_KW_OVERLAP = 0.60
-        private const val PRE_MERGE_MAX_TIME_DIFF_MS = 24 * 3600_000L
-        private const val STORYLINE_MIN_SHARED_KW = 2
+        private val PRE_MERGE_MIN_KW_OVERLAP: Double get() = RemoteConfigManager.current.summarizer.preMergeMinKwOverlap
+        private val PRE_MERGE_MAX_TIME_DIFF_MS: Long get() = RemoteConfigManager.current.summarizer.preMergeMaxTimeDiffMs
+        private val STORYLINE_MIN_SHARED_KW: Int get() = RemoteConfigManager.current.summarizer.storylineMinSharedKw
 
-        private const val TOPIC_TOKEN_LIMIT = 6000
-        private const val TOPIC_MAX_MESSAGES_LIMIT = 30
-        private const val SIGNAL_SIMILARITY_THRESHOLD = 0.8f
+        private val TOPIC_TOKEN_LIMIT: Int get() = RemoteConfigManager.current.summarizer.topicTokenLimit
+        private val TOPIC_MAX_MESSAGES_LIMIT: Int get() = RemoteConfigManager.current.summarizer.topicMaxMessagesLimit
+        private val SIGNAL_SIMILARITY_THRESHOLD: Float get() = RemoteConfigManager.current.summarizer.signalSimilarityThreshold
 
-        private const val MAX_SUMMARIZATION_ATTEMPTS = 10
-        private const val SINGLE_NEWS_CHAR_LIMIT = 3000
+        private val MAX_SUMMARIZATION_ATTEMPTS: Int get() = RemoteConfigManager.current.summarizer.maxSummarizationAttempts
+        private val SINGLE_NEWS_CHAR_LIMIT: Int get() = RemoteConfigManager.current.summarizer.singleNewsCharLimit
         private const val TAG = "NewsSummarizer"
     }
 
@@ -2064,6 +2065,23 @@ class NewsSummarizer(private val llm: LLMClient) {
         val fullDate: String
             get() = getFormattedTimeUnix(System.currentTimeMillis(), fullDate = true)
 
+        private val PLACEHOLDER_REGEX = Regex("""\{\{([a-z0-9_]+)\}\}""")
+
+        private fun renderRemotePrompt(
+            template: String?,
+            requiredPlaceholders: List<String>,
+            vars: Map<String, String>
+        ): String? {
+            val promptsCfg = RemoteConfigManager.current.prompts
+            if (!promptsCfg.isCompatible()) return null
+            val raw = template?.trim() ?: return null
+            if (raw.isEmpty()) return null
+            if (requiredPlaceholders.any { !raw.contains("{{$it}}") }) return null
+            return PLACEHOLDER_REGEX.replace(raw) { match ->
+                vars[match.groupValues[1]] ?: match.value
+            }
+        }
+
         fun buildSmartMergePrompt(
             topics: List<Topics>,
             targetLimit: Int,
@@ -2094,6 +2112,20 @@ class NewsSummarizer(private val llm: LLMClient) {
             } else {
                 """[{"title": "Заголовок конкретного события", "src": [0, 2], "weight": 9}]"""
             }
+
+            renderRemotePrompt(
+                template = RemoteConfigManager.current.prompts.smartMerge,
+                requiredPlaceholders = listOf("json_input"),
+                vars = mapOf(
+                    "json_input" to jsonInput,
+                    "target_limit" to targetLimit.toString(),
+                    "lang" to lang,
+                    "banned" to banned,
+                    "macro_tag_rule" to macroTagRule,
+                    "output_format_example" to outputFormatExample,
+                    "full_date" to fullDate
+                )
+            )?.let { return it }
 
             return """
                 Задача: Склей полные дубликаты и выдели наиболее значимые независимые новости.
@@ -2137,6 +2169,17 @@ class NewsSummarizer(private val llm: LLMClient) {
             }
             val jsonInput = JSONArray(indexedInput).toString()
 
+            renderRemotePrompt(
+                template = RemoteConfigManager.current.prompts.macroTags,
+                requiredPlaceholders = listOf("json_input"),
+                vars = mapOf(
+                    "json_input" to jsonInput,
+                    "lang" to lang,
+                    "existing_hint" to existingHint,
+                    "full_date" to fullDate
+                )
+            )?.let { return it }
+
             return """
                 Задача: Присвой каждой новости ровно 1 краткую верхнеуровневую категорию (macro_tag).
                 ПРАВИЛА:
@@ -2163,6 +2206,19 @@ class NewsSummarizer(private val llm: LLMClient) {
             val sanitizedBatch = batch.joinToString("\n") { msg ->
                 "• ${msg.cleanText.replace("\"", "'").replace("`", "").take(charLimit)} (id - ${msg.id})"
             }
+
+            renderRemotePrompt(
+                template = RemoteConfigManager.current.prompts.extraction,
+                requiredPlaceholders = listOf("sanitized_batch"),
+                vars = mapOf(
+                    "sanitized_batch" to sanitizedBatch,
+                    "full_date" to fullDate,
+                    "max_limit" to maxLimit.toString(),
+                    "lang" to lang,
+                    "banned" to banned,
+                    "burst_keywords" to burstKeywords
+                )
+            )?.let { return it }
 
             return """
                 Текущая дата - $fullDate. Учитывай это при обработке дат.
@@ -2237,6 +2293,34 @@ class NewsSummarizer(private val llm: LLMClient) {
                 " По возможности используй наиболее подходящую краткую категорию из уже существующих (${existingThemeNames.joinToString(", ")})."
             } else ""
 
+            val jsonInputStr = jsonInput.toString()
+            if (isBlitz) {
+                renderRemotePrompt(
+                    template = RemoteConfigManager.current.prompts.summaryBlitz,
+                    requiredPlaceholders = listOf("json_input"),
+                    vars = mapOf(
+                        "json_input" to jsonInputStr,
+                        "full_date" to fullDate,
+                        "banned" to banned,
+                        "lang" to lang,
+                        "batch_size" to batch.size.toString()
+                    )
+                )?.let { return it }
+            } else {
+                renderRemotePrompt(
+                    template = RemoteConfigManager.current.prompts.summaryFull,
+                    requiredPlaceholders = listOf("json_input"),
+                    vars = mapOf(
+                        "json_input" to jsonInputStr,
+                        "full_date" to fullDate,
+                        "banned" to banned,
+                        "lang" to lang,
+                        "batch_size" to batch.size.toString(),
+                        "existing_themes_hint" to existingThemesHint
+                    )
+                )?.let { return it }
+            }
+
             return if (isBlitz) {
                 """
                 Текущая дата - $fullDate. Учитывай это при обработке дат.
@@ -2256,7 +2340,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                 
                 ФОРМАТ (СТРОГО JSON):
                 [{"id": <id>, "title": "<Заголовок>", "text": "<текст>"}]
-                Ввод: $jsonInput
+                Ввод: $jsonInputStr
                 """.trimIndent()
             } else {
                 """
@@ -2290,7 +2374,7 @@ class NewsSummarizer(private val llm: LLMClient) {
                 ЯЗЫК: $lang.
                 ФОРМАТ (СТРОГО JSON):
                 [{"id": <id>, "title": "<Заголовок>", "text": "<статья>", "macro_tag": "<Категория>"}]
-                Ввод: $jsonInput
+                Ввод: $jsonInputStr
                 """.trimIndent()
             }
         }

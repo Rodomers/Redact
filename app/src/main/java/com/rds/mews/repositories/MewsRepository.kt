@@ -11,6 +11,10 @@ import com.rds.mews.R
 import com.rds.mews.core.GatewayHealthStatus
 import com.rds.mews.core.MewsImageLoaderFactory
 import com.rds.mews.core.NetworkMonitor
+import com.rds.mews.core.config.ConcurrencyLimits
+import com.rds.mews.core.config.DynamicModelBatchConfig
+import com.rds.mews.core.config.LlmModelOption
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.core.media.MediaCacheManager
 import com.rds.mews.core.media.MediaUrlExtractor
@@ -78,6 +82,7 @@ object MewsRepository {
     lateinit var titlesPeriod: StateFlow<TitlesPeriod>
     lateinit var titlesKeeping: StateFlow<TitlesKeeping>
     lateinit var llmModel: StateFlow<GeminiModelOption>
+    lateinit var selectedLlmModel: StateFlow<LlmModelOption>
     lateinit var titlesAutoUpdateFrequency: StateFlow<AutoUpdateFrequency>
 
     lateinit var userApiKey: StateFlow<String>
@@ -112,6 +117,7 @@ object MewsRepository {
     lateinit var videoThumbCacheSize: StateFlow<CacheSizeOption>
 
     lateinit var modelBatchInfo: StateFlow<Set<ModelBatchConfig>>
+    lateinit var dynamicModelBatchInfo: StateFlow<Map<String, DynamicModelBatchConfig>>
 
     lateinit var isOnline: StateFlow<Boolean?>
     private var _previousIsOnline: Boolean? = null
@@ -183,7 +189,8 @@ object MewsRepository {
     const val BANNED_NEWS_SET = "banned_news_set"
     const val ENABLE_PROXY = "enable_proxy"
     const val PARSER_BATCH_SIZE = "parser_batch_size"
-    const val MAX_SOURCE_ERRORS = 10
+    val MAX_SOURCE_ERRORS: Int
+        get() = RemoteConfigManager.current.parser.maxSourceErrors
 
     lateinit var sources: Flow<List<RSS>>
     lateinit var titles: Flow<List<Title>>
@@ -212,13 +219,6 @@ object MewsRepository {
         this.DEFAULT_GEMINI_API_KEY = SERVER_POOL_KEY_SENTINEL
         this.GATEWAY_ADDRESS = GatewayAddressProvider().getKey()
         GatewayAuthManager.init(appContext)
-        // Legacy direct-server credentials/addresses commented out during Gateway migration:
-        // this.DEFAULT_GEMINI_API_KEY = GeminiApiKeyProvider().getKey()
-        // this.SERVER_KEY = RssHubApiKeyProvider().getKey()
-        // this.MINIFLUX_KEY = MinifluxApiKeyProvider().getKey()
-        // this.PROXY_ADDRESS = ProxyAddressProvider().getKey()
-        // this.HUB_ADDRESS = RSSHubAddressProvider().getKey()
-        // this.MINIFLUX_ADDRESS = MinifluxAddressProvider().getKey()
 
         setContext(appContext)
 
@@ -258,17 +258,27 @@ object MewsRepository {
         enableUpdateNotification = createSettingFlow( { it.enableUpdateNotification }, false)
         enableEventsNotification = createSettingFlow( { it.enableBurstNotification }, false )
         llmModel = createSettingFlow({ it.llmModel }, defaultModel)
-
-        val normalizedPersonalKeysFlow = settingsFlow
-            .map { it.userApiKey to it.additionalApiKeys }
-            .distinctUntilChanged()
-            .map { (primaryKey, extraKeys) ->
-                (listOf(primaryKey) + extraKeys)
-                    .map { it.trim() }
-                    .filter { it.isNotBlank() && it != DEFAULT_GEMINI_API_KEY && !isLegacyDefaultGeminiKey(it) }
-                    .distinct()
-                    .take(5)
+        selectedLlmModel = combine(settingsFlow, RemoteConfigManager.config) { settings, cfg ->
+            val desiredId = settings.selectedModelId.ifBlank { settings.llmModel.apiModelName }
+            val enabled = cfg.enabledModelOptions()
+            enabled.firstOrNull { it.id == desiredId } ?: cfg.defaultModelOption()
+        }
+            .catch { e ->
+                Log.e(TAG, "Error resolving selected LLM model", e)
+                emit(RemoteConfigManager.current.defaultModelOption())
             }
+            .stateIn(externalScope, SharingStarted.Eagerly, RemoteConfigManager.current.defaultModelOption())
+
+        val normalizedPersonalKeysFlow = combine(
+            settingsFlow.map { it.userApiKey to it.additionalApiKeys }.distinctUntilChanged(),
+            RemoteConfigManager.config.map { it.clientLimits.maxUserKeys }.distinctUntilChanged()
+        ) { (primaryKey, extraKeys), maxUserKeys ->
+            (listOf(primaryKey) + extraKeys)
+                .map { it.trim() }
+                .filter { it.isNotBlank() && it != DEFAULT_GEMINI_API_KEY && !isLegacyDefaultGeminiKey(it) }
+                .distinct()
+                .take(maxUserKeys)
+        }
             .catch { e ->
                 Log.e(TAG, "Critical error in normalized keys flow", e)
                 emit(emptyList())
@@ -339,6 +349,7 @@ object MewsRepository {
         notificationsGranted = createSettingFlow({ it.notificationsGranted }, false)
 
         modelBatchInfo = createSettingFlow( { it.modelBatchInfo }, emptySet() )
+        dynamicModelBatchInfo = createSettingFlow( { it.dynamicModelBatchInfo }, emptyMap() )
 
         parserBatchSize = createSettingFlow({ it.parserBatchSize }, 50)
 
@@ -486,8 +497,9 @@ object MewsRepository {
     val autoUpdateFrequencyList: List<AutoUpdateFrequency> get() = AutoUpdateFrequency.entries
     val cacheSizeList: List<CacheSizeOption> get() = CacheSizeOption.entries
 
-    val geminiModelsList: List<GeminiModelOption> get() = GeminiModelOption.entries
-    val defaultModel: GeminiModelOption get() = GeminiModelOption.FLASH_LITE_LATEST
+    val geminiModelsList: List<LlmModelOption> get() = RemoteConfigManager.current.enabledModelOptions()
+    val defaultModelOption: LlmModelOption get() = RemoteConfigManager.current.defaultModelOption()
+    val defaultModel: GeminiModelOption get() = GeminiModelOption.fromKey(defaultModelOption.id)
 
     private val _stoppedManually = MutableStateFlow(false)
     var stoppedManually: StateFlow<Boolean> = _stoppedManually.asStateFlow()
@@ -561,7 +573,7 @@ object MewsRepository {
     }
 
     fun getSourcesWithAvatars(): Flow<List<RSS>> = channelFlow {
-        val semaphore = Semaphore(15)
+        val semaphore = Semaphore(ConcurrencyLimits.avatarResolverParallelism())
 
         sourceDao.getAllSourcesFlow()
             .combine(resolvedAvatars) { entities, avatars ->
@@ -972,22 +984,41 @@ object MewsRepository {
     fun setTitlesNum(newValue: HeadersNum) = updateSetting { it.copy(titlesNum = newValue) }
     fun setTitlesPeriod(newValue: TitlesPeriod) = updateSetting { it.copy(titlesPeriod = newValue) }
     fun setTitlesKeeping(newValue: TitlesKeeping) = updateSetting { it.copy(titlesKeeping = newValue) }
-    fun setLlmModel(newValue: GeminiModelOption) = updateSetting { it.copy(llmModel = newValue) }
+    fun setLlmModel(newValue: LlmModelOption) = updateSetting {
+        it.copy(
+            selectedModelId = newValue.id,
+            llmModel = GeminiModelOption.fromKey(newValue.id)
+        )
+    }
+    fun setLlmModel(newValue: GeminiModelOption) = updateSetting {
+        it.copy(
+            selectedModelId = newValue.apiModelName,
+            llmModel = newValue
+        )
+    }
     fun setTitlesAutoUpdateFrequency(newValue: AutoUpdateFrequency) = updateSetting { it.copy(titlesAutoUpdateFrequency = newValue) }
     fun setUserApiKeys(keys: List<String>) = updateSetting { current ->
+        val limits = RemoteConfigManager.current.clientLimits
         val cleaned = keys
             .map { it.trim() }
             .filter { it.isNotBlank() && it != DEFAULT_GEMINI_API_KEY && !isLegacyDefaultGeminiKey(it) }
             .distinct()
-            .take(5)
+            .take(limits.maxUserKeys)
 
         if (cleaned.isEmpty()) {
+            val maxServerTitles = limits.maxTitlesServerPool
+            val clampedTitlesNum = if (current.titlesNum.num > maxServerTitles) {
+                HeadersNum.entries.lastOrNull { it.num <= maxServerTitles } ?: HeadersNum.NUM_10
+            } else {
+                current.titlesNum
+            }
             current.copy(
                 userApiKey = "",
                 additionalApiKeys = emptyList(),
+                selectedModelId = defaultModelOption.id,
                 llmModel = defaultModel,
                 filterTopics = false,
-                titlesNum = if (current.titlesNum.num > 20) HeadersNum.NUM_10 else current.titlesNum
+                titlesNum = clampedTitlesNum
             )
         } else {
             current.copy(
@@ -1153,6 +1184,32 @@ object MewsRepository {
     ) {
         externalScope.launch(Dispatchers.IO) {
             settingsManager.modifyModelBatchConfig(model, transform)
+        }
+    }
+
+    fun getDynamicModelBatchConfig(modelId: String): DynamicModelBatchConfig {
+        val dynamic = dynamicModelBatchInfo.value[modelId]
+        if (dynamic != null) return dynamic
+        val legacy = modelBatchInfo.value.find { it.model.apiModelName == modelId }
+        return legacy?.let {
+            DynamicModelBatchConfig(
+                modelId = modelId,
+                kSafeMessages = it.kSafeMessages,
+                kSafeTokens = it.kSafeTokens,
+                kSafeTopics = it.kSafeTopics,
+                kSafeBlitz = it.kSafeBlitz,
+                successMessagesCount = it.successMessagesCount,
+                successTokensCount = it.successTokensCount
+            )
+        } ?: DynamicModelBatchConfig(modelId = modelId)
+    }
+
+    fun modifyDynamicModelBatchConfig(
+        modelId: String,
+        transform: (DynamicModelBatchConfig) -> DynamicModelBatchConfig
+    ) {
+        externalScope.launch(Dispatchers.IO) {
+            settingsManager.modifyDynamicModelBatchConfig(modelId, transform)
         }
     }
 

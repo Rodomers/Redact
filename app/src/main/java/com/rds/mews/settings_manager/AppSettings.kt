@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import androidx.datastore.core.Serializer
+import com.rds.mews.core.config.DynamicModelBatchConfig
 import com.rds.mews.localcore.AppTheme
 import com.rds.mews.localcore.AutoUpdateFrequency
 import com.rds.mews.localcore.CacheSizeOption
@@ -64,6 +65,7 @@ data class AppSettings(
     val userApiKey: String = "",
     val additionalApiKeys: List<String> = emptyList(),
     val llmModel: GeminiModelOption = GeminiModelOption.FLASH_LITE_LATEST,
+    val selectedModelId: String = "",
     val enableProxy: Boolean = false,
     val doNotBlockSources: Boolean = false,
 
@@ -112,7 +114,8 @@ data class AppSettings(
             successMessagesCount = 0,
             successTokensCount = 0
         )
-    }.toSet()
+    }.toSet(),
+    val dynamicModelBatchInfo: Map<String, DynamicModelBatchConfig> = emptyMap()
 )
 
 object AppSettingsSerializer : Serializer<AppSettings> {

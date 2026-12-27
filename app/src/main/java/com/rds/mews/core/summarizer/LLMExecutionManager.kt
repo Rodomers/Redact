@@ -1,7 +1,6 @@
 package com.rds.mews.core.summarizer
 
-import com.rds.mews.localcore.GeminiModelOption
-import com.rds.mews.repositories.MewsRepository
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.settings_manager.GeminiException
 import com.rds.mews.settings_manager.SummarizationErrorType
 import kotlinx.coroutines.CancellationException
@@ -45,12 +44,12 @@ class LLMExecutionManager(
                 throw fatalError
             }
 
-            val primaryModel = getModelOptionForKey(activeKeys.first())
+            val primaryModelId = llmClient.getModelForKey(activeKeys.first())
             val isProbe = batchController.shouldProbe()
 
             val batches = batchController.buildBatches(
                 items = remainingItems,
-                model = primaryModel,
+                modelId = primaryModelId,
                 isProbeFlag = isProbe,
                 textExtractor = textExtractor,
                 batchMode = batchMode
@@ -62,6 +61,8 @@ class LLMExecutionManager(
             batches.forEach { queue.addLast(PendingBatch(it, 3)) }
 
             var abortWaveException: GeminiException? = null
+            val refCharLength = RemoteConfigManager.current.summarizer.batchReferenceCharLength
+            val splitRatio = RemoteConfigManager.current.summarizer.executionSplitRatio
 
             coroutineScope {
                 for (workerKey in activeKeys) {
@@ -73,8 +74,8 @@ class LLMExecutionManager(
                             } ?: break
 
                             val batch = current.data
-                            val workerModel = getModelOptionForKey(workerKey)
-                            val kSafeTokens = batch.firstOrNull()?.let { textExtractor(it).length > 1000 } ?: false
+                            val workerModelId = llmClient.getModelForKey(workerKey)
+                            val kSafeTokens = batch.firstOrNull()?.let { textExtractor(it).length > refCharLength } ?: false
 
                             try {
                                 val prompt = promptBuilder(batch)
@@ -84,7 +85,7 @@ class LLMExecutionManager(
 
                                 stateMutex.withLock {
                                     results.add(parsedResult)
-                                    batchController.onBatchSuccess(workerModel, isProbe, batchMode, kSafeTokens)
+                                    batchController.onBatchSuccess(workerModelId, isProbe, batchMode, kSafeTokens)
 
                                     val processedIds = batch.map(idExtractor).toSet()
                                     remainingItems.removeAll { item -> idExtractor(item) in processedIds }
@@ -135,11 +136,11 @@ class LLMExecutionManager(
                                     }
                                 } else {
                                     stateMutex.withLock {
-                                        batchController.onBatchFailure(workerModel, isProbe, batchMode, kSafeTokens)
+                                        batchController.onBatchFailure(workerModelId, isProbe, batchMode, kSafeTokens)
 
                                         if (current.attemptsLeft > 1) {
                                             if (batch.size > 1) {
-                                                val splitIndex = (batch.size * 0.618).toInt().coerceAtLeast(1)
+                                                val splitIndex = (batch.size * splitRatio).toInt().coerceIn(1, batch.size - 1)
                                                 val left = batch.subList(0, splitIndex)
                                                 val right = batch.subList(splitIndex, batch.size)
                                                 queue.addFirst(PendingBatch(right, current.attemptsLeft - 1))
@@ -182,12 +183,5 @@ class LLMExecutionManager(
         }
 
         return results
-    }
-
-    private fun getModelOptionForKey(key: String): GeminiModelOption {
-        val modelApiName = llmClient.getModelForKey(key)
-        return MewsRepository.geminiModelsList.find {
-            it.apiModelName == modelApiName
-        } ?: MewsRepository.defaultModel
     }
 }

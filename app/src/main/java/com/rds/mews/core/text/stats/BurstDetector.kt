@@ -1,14 +1,11 @@
 package com.rds.mews.core.text.stats
 
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.repositories.KeywordStatsRepository
 import kotlin.math.sqrt
 
 class BurstDetector {
     companion object {
-        private const val MIN_WINDOW_TOKENS = 100
-        private const val BURST_Z_THRESHOLD = 3.1
-        private const val BURST_IDF_MULTIPLIER = 1.5f
-        private const val COLD_START_ABSOLUTE_THRESHOLD = 4.0
         private const val EPSILON = 1e-6
         private val repository = KeywordStatsRepository
     }
@@ -32,7 +29,13 @@ class BurstDetector {
         totalWindowWords: Long,
         totalNews: Double
     ): List<BurstResult> {
-        if (totalWindowWords < MIN_WINDOW_TOKENS) {
+        val cfg = RemoteConfigManager.current.burst
+        val minWindowTokens = cfg.minWindowTokens
+        val burstZThreshold = cfg.zThreshold
+        val burstIdfMultiplier = cfg.idfMultiplier
+        val coldStartThreshold = cfg.coldStartAbsoluteThreshold
+
+        if (totalWindowWords < minWindowTokens) {
             return windowData.map { item ->
                 val baseIdf = try { repository.getSmoothedIdf(item.word, totalNews) } catch (_: Throwable) { 1.0f }
                 BurstResult(
@@ -58,15 +61,15 @@ class BurstDetector {
             val zScore: Double
 
             if (stat == null || stat.historicalMean == 0.0) {
-                isBurst = adjustedFreq >= COLD_START_ABSOLUTE_THRESHOLD
-                zScore = if (isBurst) BURST_Z_THRESHOLD else 0.0
+                isBurst = adjustedFreq >= coldStartThreshold
+                zScore = if (isBurst) burstZThreshold else 0.0
             } else {
                 val stdDev = sqrt(stat.historicalVar + EPSILON)
                 zScore = (adjustedFreq - stat.historicalMean) / stdDev
-                isBurst = zScore > BURST_Z_THRESHOLD
+                isBurst = zScore > burstZThreshold
             }
 
-            val finalIdf = if (isBurst) baseIdf * BURST_IDF_MULTIPLIER else baseIdf
+            val finalIdf = if (isBurst) baseIdf * burstIdfMultiplier else baseIdf
             results.add(
                 BurstResult(
                     word = item.word,

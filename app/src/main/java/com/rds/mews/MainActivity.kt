@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationManager
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateDpAsState
@@ -14,11 +15,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rds.mews.core.config.RemoteConfigManager
+import com.rds.mews.core.config.RemoteSheetRequest
 import com.rds.mews.localcore.isNotificationPermissionGranted
 import com.rds.mews.localcore.isScheduleExactAlarm
 import com.rds.mews.repositories.MewsRepository
@@ -45,7 +51,11 @@ import com.rds.mews.ui.adaptive.rememberAdaptiveLayoutInfo
 import com.rds.mews.ui.custom_elements.MainContentPager
 import com.rds.mews.ui.custom_elements.MyBottomBar
 import com.rds.mews.ui.custom_elements.TabScreen
+import com.rds.mews.ui.custom_elements.bottom_sheet.BroadcastBottomSheet
+import com.rds.mews.ui.custom_elements.bottom_sheet.UpdateBottomSheet
 import com.rds.mews.ui.theme.MewsTheme
+import com.rds.mews.workers.EXTRA_OPEN_BROADCAST_ID
+import com.rds.mews.workers.EXTRA_OPEN_UPDATE_SHEET
 import com.rds.mews.viewmodels.SettingsScrollEvent
 import com.rds.mews.viewmodels.SettingsViewModel
 import com.rds.mews.viewmodels.SettingsViewModelFactory
@@ -58,6 +68,7 @@ import com.rds.mews.viewmodels.TitlesViewModelFactory
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import androidx.core.net.toUri
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -81,6 +92,7 @@ class MainActivity : ComponentActivity() {
         }
         val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.cancel(1)
+        RemoteConfigManager.evaluatePendingSheetIfIdle()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -89,7 +101,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        if (intent != null && intent.hasExtra("selected_tab")) {
+        if (intent == null) return
+        if (intent.hasExtra("selected_tab")) {
             val tabIndex = intent.getIntExtra("selected_tab", 0)
             MewsRepository.setCurrentTab(
                 when (tabIndex) {
@@ -99,9 +112,19 @@ class MainActivity : ComponentActivity() {
                 }
             )
         }
+        if (intent.getBooleanExtra(EXTRA_OPEN_UPDATE_SHEET, false)) {
+            intent.removeExtra(EXTRA_OPEN_UPDATE_SHEET)
+            RemoteConfigManager.openUpdateSheetExplicitly()
+        }
+        val broadcastId = intent.getStringExtra(EXTRA_OPEN_BROADCAST_ID)
+        if (!broadcastId.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_OPEN_BROADCAST_ID)
+            RemoteConfigManager.openBroadcastExplicitly(broadcastId)
+        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen() {
     val settingsViewModel: SettingsViewModel = viewModel(factory = SettingsViewModelFactory())
@@ -374,6 +397,66 @@ fun MainScreen() {
                         tooltipEvents = MewsRepository.tooltipEvents,
                         selectionState = selectionState
                     )
+
+                    val activeRemoteSheet by RemoteConfigManager.activeSheet.collectAsStateWithLifecycle()
+                    val sheetContext = LocalContext.current
+
+                    activeRemoteSheet?.let { sheet ->
+                        val sheetKey = when (sheet) {
+                            is RemoteSheetRequest.Update -> "update_${sheet.update.latestVersionCode}"
+                            is RemoteSheetRequest.Broadcast -> "broadcast_${sheet.broadcast.id}"
+                        }
+                        key(sheetKey) {
+                            val remoteSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                            when (sheet) {
+                                is RemoteSheetRequest.Update -> {
+                                    UpdateBottomSheet(
+                                        update = sheet.update,
+                                        isUnsupported = sheet.isUnsupported,
+                                        onDownload = {
+                                            try {
+                                                val uri = sheet.update.downloadUrl.toUri()
+                                                sheetContext.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, uri).apply {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                )
+                                            } catch (e: Exception) {
+                                                Log.w("MainActivity", "Failed to open update download URL", e)
+                                            }
+                                        },
+                                        onLater = {
+                                            RemoteConfigManager.deferUpdateForSession()
+                                        },
+                                        sheetState = remoteSheetState,
+                                        scope = scope
+                                    )
+                                }
+                                is RemoteSheetRequest.Broadcast -> {
+                                    BroadcastBottomSheet(
+                                        broadcast = sheet.broadcast,
+                                        onDismiss = {
+                                            RemoteConfigManager.dismissBroadcast(sheet.broadcast.id)
+                                        },
+                                        onActionClick = { url ->
+                                            try {
+                                                val uri = url.toUri()
+                                                sheetContext.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, uri).apply {
+                                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    }
+                                                )
+                                            } catch (e: Exception) {
+                                                Log.w("MainActivity", "Failed to open broadcast action URL", e)
+                                            }
+                                        },
+                                        sheetState = remoteSheetState,
+                                        scope = scope
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

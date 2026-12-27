@@ -3,6 +3,9 @@ package com.rds.mews.localcore
 import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.rds.mews.core.config.LlmModelOption
+import com.rds.mews.core.config.RemoteFeedback
+import com.rds.mews.core.config.RemoteUpdateConfig
 import com.rds.mews.database.main.ThemeEntity
 import com.rds.mews.settings_manager.SummarizationErrorType
 
@@ -97,7 +100,7 @@ data class SettingsUiState(
     val titlesSorting: TitleSorting,
     val headersNum: HeadersNum,
     val geminiApiText: String,
-    val currentLlmModel: GeminiModelOption,
+    val currentLlmModel: LlmModelOption,
     val titlesPeriod: TitlesPeriod,
     val titlesKeeping: TitlesKeeping,
     val rssUpdateInterval: Int,
@@ -109,17 +112,18 @@ data class SettingsUiState(
     val alarmFrequency: AutoUpdateFrequency,
     val bannedNews: Set<String>,
     val proxyEnabled: Boolean,
+    val maxTitlesServerPool: Int,
     val showAlarmsSheet: Boolean,
     val showNotificationsSheet: Boolean,
     val defaultApiCheck: Boolean,
-    val defaultGeminiModel: GeminiModelOption,
+    val defaultGeminiModel: LlmModelOption,
     val geminiApiBuffer: List<String>,
     val isApiKeyCorrect: List<Boolean>,
     val copyPlainText: Boolean,
     val keepUnreadTitles: Boolean,
     val enableUpdateNotifications: Boolean,
     val enableEventsNotification: Boolean,
-    val geminiModels: List<GeminiModelOption>,
+    val geminiModels: List<LlmModelOption>,
     val darkThemes: List<DarkTheme>,
     val appThemes: List<AppTheme>,
     val titleSortingList: List<TitleSorting>,
@@ -131,6 +135,9 @@ data class SettingsUiState(
     val videoCacheSize: CacheSizeOption,
     val videoThumbCacheSize: CacheSizeOption,
     val cacheSizes: List<CacheSizeOption>,
+    val remoteFeedback: RemoteFeedback,
+    val updateConfig: RemoteUpdateConfig,
+    val isUpdateAvailable: Boolean,
 )
 
 @Immutable
@@ -162,7 +169,7 @@ data class SettingsUiFunctions(
     val setUpdateNotifications: (Boolean) -> Unit,
     val setEventsNotification: (Boolean) -> Unit,
     val delBannedNews: (String) -> Unit,
-    val setCurrentLlm: (GeminiModelOption) -> Unit,
+    val setCurrentLlm: (LlmModelOption) -> Unit,
     val setUserGeminiApi: (List<String>) -> Unit,
     val resetUserGeminiApi: () -> Unit,
     val setProxyEnabled: (Boolean) -> Unit,
@@ -179,7 +186,8 @@ data class SettingsUiFunctions(
     val clearFeed: () -> Unit,
     val setImageCacheSize: (CacheSizeOption) -> Unit,
     val setVideoCacheSize: (CacheSizeOption) -> Unit,
-    val setVideoThumbCacheSize: (CacheSizeOption) -> Unit
+    val setVideoThumbCacheSize: (CacheSizeOption) -> Unit,
+    val openUpdateSheet: () -> Unit
 )
 
 data class SourcesGroupState(val group: SourceType, val expanded: Boolean)

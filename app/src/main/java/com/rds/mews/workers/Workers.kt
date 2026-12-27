@@ -8,6 +8,8 @@ import com.rds.mews.core.parser.MinifluxClient
 import com.rds.mews.core.parser.MinifluxEntry
 import com.rds.mews.core.parser.RssFetcher
 import com.rds.mews.core.SharedHttpClient
+import com.rds.mews.core.config.ConcurrencyLimits
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.database.main.MessageEntity
 import com.rds.mews.database.main.SourceEntity
 import com.rds.mews.localcore.SummarizationResult
@@ -70,19 +72,25 @@ class ParserWorker(
 
     override suspend fun doWork(): Result {
         if (!MewsRepository.isInitialized) return Result.retry()
+        RemoteConfigManager.refresh(force = false)
         MewsRepository.checkServersHealth()
 
         return try {
             withContext(Dispatchers.IO) {
+                val parserCfg = RemoteConfigManager.current.parser
                 val httpClient = SharedHttpClient.createInstance()
                 try {
                     val minifluxClient = MinifluxClient(httpClient)
                     val sourcesQueue = MewsRepository.getSourcesQueue()
+                    val doNotBlock = MewsRepository.doNotBlockSources.first()
 
-                    val semaphore = Semaphore(4)
+                    val semaphore = Semaphore(ConcurrencyLimits.parserParallelism())
                     coroutineScope {
                         sourcesQueue
-                            .filter { it.errCount < MewsRepository.MAX_SOURCE_ERRORS && System.currentTimeMillis() - it.lastSyncTime > 1_800_000 }
+                            .filter {
+                                (it.errCount < parserCfg.maxSourceErrors || doNotBlock) &&
+                                    System.currentTimeMillis() - it.lastSyncTime > parserCfg.sourceSyncIntervalMs
+                            }
                             .map { source ->
                                 async(Dispatchers.IO) {
                                     semaphore.withPermit {
@@ -95,7 +103,7 @@ class ParserWorker(
                     httpClient.close()
                 }
 
-                MewsRepository.messageTimeKill(864000L)
+                MewsRepository.messageTimeKill(parserCfg.messageTtlSec)
                 KnowledgeGraphManager.applyDailyDecay()
                 KeywordStatsRepository.clearOldKeywords()
                 KeywordStatsRepository.recalculateHistoricalStats()
@@ -117,7 +125,8 @@ class ParserWorker(
         minifluxClient: MinifluxClient
     ) {
         try {
-            val cursorTimeMs = maxOf(source.lastSyncTime, System.currentTimeMillis() - 864000000L)
+            val ttlMs = RemoteConfigManager.current.parser.messageTtlSec * 1000L
+            val cursorTimeMs = maxOf(source.lastSyncTime, System.currentTimeMillis() - ttlMs)
             val entries = fetchEntriesWithFallback(source, cursorTimeMs, minifluxClient)
 
             if (entries.isEmpty()) {
@@ -339,7 +348,8 @@ class ParserWorker(
     ): List<MinifluxEntry> {
         if (minifluxClient.isConfigured) {
             try {
-                val entries = minifluxClient.syncEntries(source.feedUrl, cursorTimeMs, limit = 500, autoCreate = true)
+                val syncLimit = RemoteConfigManager.current.parser.syncLimit
+                val entries = minifluxClient.syncEntries(source.feedUrl, cursorTimeMs, limit = syncLimit, autoCreate = true)
                 if (entries.isNotEmpty()) {
                     return entries
                 }

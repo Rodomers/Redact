@@ -78,9 +78,6 @@ object GraphCache {
 }
 
 object KnowledgeGraphManager {
-    private const val DEFAULT_DECAY_FACTOR = 0.98
-    private const val DEFAULT_CUTOFF_THRESHOLD = 0.5
-    private const val DEFAULT_EXPANSION_THRESHOLD = 0.3
     private val repository = KeywordStatsRepository
 
     fun countCouplingWeight(
@@ -96,7 +93,7 @@ object KnowledgeGraphManager {
 
     suspend fun expandContext(
         initialKeywords: Set<String>,
-        threshold: Double = DEFAULT_EXPANSION_THRESHOLD
+        threshold: Double = com.rds.mews.core.config.RemoteConfigManager.current.graph.expansionThreshold
     ): Set<String> {
         if (initialKeywords.isEmpty()) return initialKeywords
 
@@ -108,8 +105,8 @@ object KnowledgeGraphManager {
     }
 
     fun applyDailyDecay(
-        decayFactor: Double = DEFAULT_DECAY_FACTOR,
-        cutoff: Double = DEFAULT_CUTOFF_THRESHOLD
+        decayFactor: Double = com.rds.mews.core.config.RemoteConfigManager.current.graph.decayFactor,
+        cutoff: Double = com.rds.mews.core.config.RemoteConfigManager.current.graph.cutoffThreshold
     ) {
         repository.applyDailyDecay(decayFactor, cutoff)
     }
@@ -284,7 +281,7 @@ object KnowledgeGraphManager {
         }
 
         val edgesToUpsert = mutableListOf<KnowledgeGraphEntity>()
-        val cutoffThreshold = DEFAULT_CUTOFF_THRESHOLD
+        val cutoffThreshold = com.rds.mews.core.config.RemoteConfigManager.current.graph.cutoffThreshold
 
         for ((pair, coCount) in pairCoOccurrence) {
             val freqA = singleTermFrequency[pair.first] ?: coCount

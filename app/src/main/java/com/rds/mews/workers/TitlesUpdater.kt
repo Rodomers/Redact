@@ -34,7 +34,7 @@ class TitlesUpdater() {
             val lastUpdate = MewsRepository.lastTitlesUpdate.first()
             val updateDeltaMills = System.currentTimeMillis() - lastUpdate
             val enableProxy = MewsRepository.proxyEnabled.first()
-            val currentLLM = MewsRepository.llmModel.first().apiModelName
+            val currentLLM = MewsRepository.selectedLlmModel.first().id
             val llmApiKey = MewsRepository.userApiKey.first()
             val titlesUpdatePeriodSetting = MewsRepository.titlesPeriod.first().num
 

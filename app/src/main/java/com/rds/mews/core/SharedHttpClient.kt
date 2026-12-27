@@ -77,7 +77,6 @@ object SharedHttpClient {
                     reqBuilder.build()
                 }
 
-                // Do not auto-upgrade Gateway HTTP requests to HTTPS.
                 if (request.url.scheme == "http" && !isGatewayHost) {
                     val httpsRequest = request.newBuilder()
                         .url(request.url.newBuilder().scheme("https").build())
@@ -109,7 +108,12 @@ object SharedHttpClient {
                 Log.d("API_LOG", "--> ${request.method} $sanitizedUrl")
                 try {
                     val response = chain.proceed(request)
-                    Log.d("API_LOG", "<-- ${response.code} ${if (response.isSuccessful) "OK" else "FAIL"}")
+                    val statusLabel = when {
+                        response.isSuccessful -> "OK"
+                        response.code == 304 -> "NOT MODIFIED"
+                        else -> "FAIL"
+                    }
+                    Log.d("API_LOG", "<-- ${response.code} $statusLabel")
                     response
                 } catch (e: Exception) {
                     Log.e("API_LOG", "<-- ERROR: ${e.javaClass.simpleName} - ${e.message}")
@@ -178,7 +182,6 @@ object SharedHttpClient {
             request("POST", url, body, headers)
 
         override fun close() {
-            // Shared OkHttpClient connection pool and dispatcher live for the process lifetime.
         }
     }
 

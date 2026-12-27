@@ -6,6 +6,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.dataStore
 import androidx.datastore.migrations.SharedPreferencesMigration
 import androidx.datastore.migrations.SharedPreferencesView
+import com.rds.mews.core.config.DynamicModelBatchConfig
 import com.rds.mews.localcore.*
 import com.rds.mews.repositories.MewsRepository
 import kotlinx.coroutines.flow.Flow
@@ -161,6 +162,31 @@ class SettingsManager(private val context: Context) {
                 .toSet() + updated
 
             current.copy(modelBatchInfo = updatedSet)
+        }
+    }
+
+    suspend fun modifyDynamicModelBatchConfig(
+        modelId: String,
+        transform: (DynamicModelBatchConfig) -> DynamicModelBatchConfig
+    ) {
+        updateSettings { current ->
+            val legacy = current.modelBatchInfo.find { it.model.apiModelName == modelId }
+            val existing = current.dynamicModelBatchInfo[modelId]
+                ?: legacy?.let {
+                    DynamicModelBatchConfig(
+                        modelId = modelId,
+                        kSafeMessages = it.kSafeMessages,
+                        kSafeTokens = it.kSafeTokens,
+                        kSafeTopics = it.kSafeTopics,
+                        kSafeBlitz = it.kSafeBlitz,
+                        successMessagesCount = it.successMessagesCount,
+                        successTokensCount = it.successTokensCount
+                    )
+                }
+                ?: DynamicModelBatchConfig(modelId = modelId)
+
+            val updated = transform(existing)
+            current.copy(dynamicModelBatchInfo = current.dynamicModelBatchInfo + (modelId to updated))
         }
     }
 }

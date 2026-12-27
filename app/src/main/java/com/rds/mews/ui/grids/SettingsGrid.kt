@@ -7,11 +7,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
+import androidx.core.net.toUri
+import com.rds.mews.core.config.isValidHttpUrl
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -48,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
@@ -102,8 +107,9 @@ fun SettingsScreen(
     val bannedNewsScreenOpened by viewModel.bannedNewsScreenOpened.collectAsStateWithLifecycle()
     val geminiScreenOpened by viewModel.geminiScreenOpened.collectAsStateWithLifecycle()
 
-    val geminiModels = viewModel.geminiModels
-    val defaultGeminiModel = viewModel.defaultGeminiModel
+    val remoteConfig by viewModel.remoteConfig.collectAsStateWithLifecycle()
+    val geminiModels by viewModel.geminiModels.collectAsStateWithLifecycle()
+    val defaultGeminiModel by viewModel.defaultGeminiModel.collectAsStateWithLifecycle()
 
     val geminiBuffer by viewModel.geminiKeyBuffer.collectAsStateWithLifecycle()
     val isApiKeyValid by viewModel.isApiKeyCorrect.collectAsStateWithLifecycle()
@@ -176,6 +182,7 @@ fun SettingsScreen(
         alarmFrequency = alarmFrequency,
         bannedNews = bannedNews,
         proxyEnabled = proxyEnabled,
+        maxTitlesServerPool = remoteConfig.clientLimits.maxTitlesServerPool,
         showAlarmsSheet = showAlarmsSheet,
         showNotificationsSheet = showNotificationsSheet,
         defaultApiCheck = isApiKeyDefault,
@@ -197,7 +204,10 @@ fun SettingsScreen(
         imageCacheSize = imageCacheSize,
         videoCacheSize = videoCacheSize,
         videoThumbCacheSize = videoThumbCacheSize,
-        cacheSizes = viewModel.cacheSizes
+        cacheSizes = viewModel.cacheSizes,
+        remoteFeedback = remoteConfig.feedback,
+        updateConfig = remoteConfig.update,
+        isUpdateAvailable = com.rds.mews.core.config.RemoteConfigManager.isUpdateAvailable(remoteConfig)
     )
 
     val functions = remember {
@@ -246,7 +256,8 @@ fun SettingsScreen(
             setEventsNotification = viewModel::setEventsNotifications,
             setImageCacheSize = viewModel::setImageCacheSize,
             setVideoCacheSize = viewModel::setVideoCacheSize,
-            setVideoThumbCacheSize = viewModel::setVideoThumbCacheSize
+            setVideoThumbCacheSize = viewModel::setVideoThumbCacheSize,
+            openUpdateSheet = viewModel::openUpdateSheet
         )
     }
 
@@ -380,17 +391,20 @@ fun SettingsGrid(
         stringResource(sorting.stringId) to { functions.setTitlesSorting(sorting) }
     }
 
-    LaunchedEffect(state.defaultApiCheck, state.headersNum) {
-        if (state.defaultApiCheck && state.headersNum.num > 20) {
-            functions.setTitlesNum(HeadersNum.NUM_20)
+    LaunchedEffect(state.defaultApiCheck, state.headersNum, state.maxTitlesServerPool) {
+        if (state.defaultApiCheck && state.headersNum.num > state.maxTitlesServerPool) {
+            val maxAllowed = state.headersNumList.lastOrNull { it.num <= state.maxTitlesServerPool } ?: HeadersNum.NUM_10
+            functions.setTitlesNum(maxAllowed)
         }
     }
 
-    var titlesDropdownItems = state.headersNumList.map { num ->
-        pluralStringResource(num.stringId, num.num, num.num) to { functions.setTitlesNum(num) }
+    val effectiveHeadersList = if (state.defaultApiCheck) {
+        state.headersNumList.filter { it.num <= state.maxTitlesServerPool }.ifEmpty { listOf(HeadersNum.NUM_10) }
+    } else {
+        state.headersNumList
     }
-    if (state.defaultApiCheck) {
-        titlesDropdownItems = titlesDropdownItems.subList(0, 4)
+    val titlesDropdownItems = effectiveHeadersList.map { num ->
+        pluralStringResource(num.stringId, num.num, num.num) to { functions.setTitlesNum(num) }
     }
 
     val limitationDropdownItems = state.titlesPeriods.map { period ->
@@ -407,7 +421,7 @@ fun SettingsGrid(
 
     val geminiModelDropdownItems = remember(state.geminiModels, functions) {
         state.geminiModels.map { model ->
-            model.displayedName to { functions.setCurrentLlm(model) }
+            model.displayName to { functions.setCurrentLlm(model) }
         }
     }
 
@@ -841,7 +855,7 @@ fun SettingsGrid(
                     buttons = titlesDropdownItems,
                     density = density,
                     cornerShape = Shapes.large,
-                    initialSelectedIndex = state.headersNumList.indexOfFirst(state.headersNum::equals)
+                    initialSelectedIndex = effectiveHeadersList.indexOfFirst(state.headersNum::equals).coerceAtLeast(0)
                 )
             }
         }
@@ -950,8 +964,8 @@ fun SettingsGrid(
                         },
                         density = density,
                         cornerShape = Shapes.large,
-                        initialSelectedIndex = geminiModelDropdownItems.indexOfFirst { item ->
-                            state.geminiModels.find { it.displayedName == item.first } == state.currentLlmModel
+                        initialSelectedIndex = state.geminiModels.indexOfFirst {
+                            it.id == state.currentLlmModel.id
                         }.coerceAtLeast(0)
                     )
                 }
@@ -1254,13 +1268,80 @@ fun SettingsGrid(
                 }
             }
 
+            if (state.isUpdateAvailable) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    val updateLabel = if (state.updateConfig.latestVersionName.isNotBlank()) {
+                        stringResource(
+                            R.string.settings_update_available_version,
+                            state.updateConfig.latestVersionName
+                        )
+                    } else {
+                        stringResource(R.string.settings_update_available)
+                    }
+                    val downloadLabel = stringResource(R.string.download)
+                    val downloadBtnInputs = remember(downloadLabel, state.updateConfig.downloadUrl) {
+                        TextButtonInputs(
+                            text = downloadLabel,
+                            action = {
+                                try {
+                                    val uri = state.updateConfig.downloadUrl.toUri()
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, uri).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                } catch (e: Exception) {
+                                    Log.w("SettingsGrid", "Failed to open update download URL", e)
+                                    functions.openUpdateSheet()
+                                }
+                            }
+                        )
+                    }
+                    SettingsItem(
+                        text = updateLabel,
+                        modifier = Modifier
+                            .clickable { functions.openUpdateSheet() }
+                            .padding(top = 12.dp, bottom = verticalArrangement)
+                    ) {
+                        CustomTextButton(
+                            inputs = downloadBtnInputs,
+                            modifier = Modifier
+                                .wrapContentSize()
+                                .widthIn(min = 150.dp, max = 250.dp),
+                            shape = Shapes.large,
+                            defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
+                            textColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+            }
+
             item(span = { GridItemSpan(maxLineSpan) }) {
+                val configuration = LocalConfiguration.current
+                val isRussian = configuration.locales[0]?.language.equals("ru", ignoreCase = true)
+                val defaultFeedback = stringResource(R.string.settings_footnote_feedback_default)
+                val feedbackLine = state.remoteFeedback.resolveText(isRussian, defaultFeedback)
+                val versionLine = stringResource(
+                    R.string.settings_footnote_version,
+                    stringResource(R.string.app_version)
+                )
+                val feedbackUrl = state.remoteFeedback.url?.trim()?.takeIf { it.isValidHttpUrl() }
                 CustomBottomFootnote(
-                    stringResource(
-                        R.string.settings_footnote_text,
-                        stringResource(R.string.app_version)
-                    ),
-                    modifier = Modifier.padding(vertical = verticalArrangement)
+                    text = "$feedbackLine\n$versionLine",
+                    modifier = Modifier.padding(vertical = verticalArrangement),
+                    onClick = feedbackUrl?.let { url ->
+                        {
+                            try {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, url.toUri()).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            } catch (e: Exception) {
+                                Log.w("SettingsGrid", "Failed to open feedback URL", e)
+                            }
+                        }
+                    }
                 )
             }
 

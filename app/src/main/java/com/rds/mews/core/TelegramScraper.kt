@@ -1,6 +1,7 @@
 package com.rds.mews.core
 
 import android.util.Log
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.core.parser.MinifluxClient
 import com.rds.mews.core.parser.MinifluxEntry
 import com.rds.mews.database.main.SourceEntity
@@ -124,10 +125,11 @@ class TelegramRssClient {
     }
 
     private suspend fun downloadHtml(url: String): String = withContext(Dispatchers.IO) {
+        val parserCfg = RemoteConfigManager.current.parser
         var attempt = 0
-        val maxAttempts = 5
-        var backoffMs = 1000L
-        val maxBackoffMs = 10000L
+        val maxAttempts = parserCfg.tgMaxAttempts
+        var backoffMs = parserCfg.tgBackoffMs
+        val maxBackoffMs = parserCfg.tgMaxBackoffMs
 
         while (attempt < maxAttempts) {
             attempt++
@@ -172,6 +174,10 @@ class TelegramRssClient {
         minifluxClient: MinifluxClient,
         sinceTimeMs: Long
     ): Boolean = withContext(Dispatchers.IO) {
+        val remoteCfg = RemoteConfigManager.current
+        if (!remoteCfg.flags.auditEnabled) return@withContext false
+        val parserCfg = remoteCfg.parser
+
         val channelUrl = source.feedUrl.ifBlank { source.websiteUrl }
         val localItems = fetchChannelMessages(channelUrl, lastSyncTimeMs = 0L, maxPagesLimit = 1)
         if (localItems.isEmpty()) return@withContext false
@@ -183,16 +189,17 @@ class TelegramRssClient {
 
         if (localTimes.isEmpty()) return@withContext false
 
-        val twoHoursMs = 2 * 3600_000L
-        val windowItems = localTimes.take(10)
+        val lagThresholdMs = parserCfg.auditLagHours.toLong() * 3600_000L
+        val windowItems = localTimes.take(parserCfg.auditWindowSize)
         val (latestLocalTime, _) = windowItems.first()
         val oldestLocalTime = windowItems.last().first
-        val auditAfterMs = (minOf(oldestLocalTime, latestLocalTime - twoHoursMs) - 60_000L).coerceAtLeast(0L)
+        val auditAfterMs = (minOf(oldestLocalTime, latestLocalTime - lagThresholdMs) - parserCfg.auditTimeBufferMs)
+            .coerceAtLeast(0L)
 
         val auditEntries = minifluxClient.syncEntries(
             feedUrl = source.feedUrl,
             afterTimeMs = auditAfterMs,
-            limit = 500,
+            limit = parserCfg.syncLimit,
             autoCreate = false
         )
 
@@ -200,12 +207,12 @@ class TelegramRssClient {
             parseIsoDate(entry.published_at)
         } ?: 0L
 
-        if (latestLocalTime - latestMinifluxTime > twoHoursMs) {
+        if (latestLocalTime - latestMinifluxTime > lagThresholdMs) {
             val minifluxLinks = auditEntries.map { it.url }.toSet()
             val missingCount = windowItems.count { (_, item) -> !minifluxLinks.contains(item.link) }
             val missingRatio = missingCount.toFloat() / windowItems.size.toFloat()
 
-            if (missingRatio >= 0.40f) {
+            if (missingRatio >= parserCfg.auditMissingRatio) {
                 MewsRepository.setTooltipState(TooltipOptions.ServerFeedLag(source.originalName))
 
                 for ((pubTime, item) in windowItems) {

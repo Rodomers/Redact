@@ -263,6 +263,19 @@
     <string name="titles_updated_text">Tap the notification to read</string>
     <string name="burst_notification_name">Event notifications</string>
     <string name="burst_notification_title">Something seems to have happened!</string>
+    <string name="app_update_notification_channel">App updates</string>
+    <string name="app_update_notification_title">New version %s available</string>
+    <string name="app_update_notification_text">Tap to view release notes and download</string>
+    <string name="broadcast_notification_channel">Developer announcements</string>
+    <string name="update_sheet_title">Update available</string>
+    <string name="update_sheet_title_version">Update %s</string>
+    <string name="update_sheet_later">Later</string>
+    <string name="update_sheet_default_body">A new version of the app is available.</string>
+    <string name="update_sheet_unsupported_warning">Your current version is outdated and may not work properly with the server. Updating is strongly recommended.</string>
+    <string name="settings_update_available">New version available</string>
+    <string name="settings_update_available_version">New version available (%s)</string>
+    <string name="settings_footnote_feedback_default">Feedback (Telegram): @redact_app</string>
+    <string name="settings_footnote_version">Version %s</string>
 
     <string name="greeting_1">No more noise.</string>
     <string name="greeting_2">We stripped away the clutter. Just facts and the core story.</string>

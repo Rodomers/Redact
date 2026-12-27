@@ -272,6 +272,19 @@
     <string name="titles_updated_text">Нажмите на уведомление, чтобы прочитать</string>
     <string name="burst_notification_name">Уведомления о событиях</string>
     <string name="burst_notification_title">Кажется, что-то произошло…</string>
+    <string name="app_update_notification_channel">Обновления приложения</string>
+    <string name="app_update_notification_title">Доступна новая версия %s</string>
+    <string name="app_update_notification_text">Нажмите, чтобы посмотреть изменения и скачать обновление</string>
+    <string name="broadcast_notification_channel">Сообщения от разработчика</string>
+    <string name="update_sheet_title">Доступно обновление</string>
+    <string name="update_sheet_title_version">Обновление %s</string>
+    <string name="update_sheet_later">Потом</string>
+    <string name="update_sheet_default_body">Доступна новая версия приложения.</string>
+    <string name="update_sheet_unsupported_warning">Текущая версия устарела и может работать некорректно с сервером. Рекомендуется обновиться.</string>
+    <string name="settings_update_available">Доступна новая версия</string>
+    <string name="settings_update_available_version">Доступна новая версия (%s)</string>
+    <string name="settings_footnote_feedback_default">Обратная связь (Telegram): @redact_app</string>
+    <string name="settings_footnote_version">Версия %s</string>
 
     <string name="greeting_1">Больше — никакой воды.</string>
     <string name="greeting_2">Мы убрали всё лишнее. Оставили только факты и суть событий.</string>

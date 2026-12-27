@@ -4,6 +4,9 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.rds.mews.core.config.LlmModelOption
+import com.rds.mews.core.config.RemoteConfig
+import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.localcore.*
 import com.rds.mews.repositories.MewsRepository
 import kotlinx.coroutines.Job
@@ -74,8 +77,13 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     val titlesKeepings: List<TitlesKeeping> = repository.titlesKeepingList
     val autoUpdateFrequencies: List<AutoUpdateFrequency> = repository.autoUpdateFrequencyList
     val cacheSizes: List<CacheSizeOption> = repository.cacheSizeList
-    val geminiModels: List<GeminiModelOption> = repository.geminiModelsList
-    val defaultGeminiModel: GeminiModelOption = repository.defaultModel
+    val remoteConfig: StateFlow<RemoteConfig> = RemoteConfigManager.config
+    val geminiModels: StateFlow<List<LlmModelOption>> = RemoteConfigManager.config
+        .map { it.enabledModelOptions() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.geminiModelsList)
+    val defaultGeminiModel: StateFlow<LlmModelOption> = RemoteConfigManager.config
+        .map { it.defaultModelOption() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.defaultModelOption)
 
     val compactTabBar: StateFlow<Boolean> = repository.compactTabBar
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
@@ -118,8 +126,8 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     val useThemesPriority: StateFlow<Boolean> = repository.useThemesPriority
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    val currentLlm: StateFlow<GeminiModelOption> = repository.llmModel
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), defaultGeminiModel)
+    val currentLlm: StateFlow<LlmModelOption> = repository.selectedLlmModel
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.defaultModelOption)
 
     val userApi: StateFlow<String> = repository.userApiKey
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
@@ -174,10 +182,11 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     fun setGeminiKeyBuffer(index: Int, value: String) {
         val currentList = _geminiKeyBuffer.value.toMutableList()
         if (index !in currentList.indices) return
+        val maxKeys = RemoteConfigManager.current.clientLimits.maxUserKeys
 
         currentList[index] = value
 
-        if (currentList.last().isNotBlank() && currentList.size < 5) {
+        if (currentList.last().isNotBlank() && currentList.size < maxKeys) {
             currentList.add("")
         }
         while (currentList.size > 1 && currentList.last().isBlank() && currentList[currentList.size - 2].isBlank()) {
@@ -220,14 +229,15 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     private fun initGeminiBufferFromRepo() {
         validationJobs.values.forEach { it.cancel() }
         validationJobs.clear()
+        val maxKeys = RemoteConfigManager.current.clientLimits.maxUserKeys
 
         val savedKeys = repository.userApiKeys.value
             .filter { it.isNotBlank() && it != _defaultApiKey }
-            .take(5)
+            .take(maxKeys)
 
         savedKeys.forEach { validationCache[it] = true }
 
-        val initialSlots = if (savedKeys.size < 5) savedKeys + "" else savedKeys
+        val initialSlots = if (savedKeys.size < maxKeys) savedKeys + "" else savedKeys
         _geminiKeyBuffer.value = initialSlots
         _isApiKeyCorrect.value = initialSlots.map { it.isNotBlank() && validationCache[it] == true }
     }
@@ -292,7 +302,7 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
 
     fun setFilterTopics(value: Boolean) = viewModelScope.launch { repository.setFilterTopics(value) }
 
-    fun setCurrentLlm(value: GeminiModelOption) = viewModelScope.launch { repository.setLlmModel(value) }
+    fun setCurrentLlm(value: LlmModelOption) = viewModelScope.launch { repository.setLlmModel(value) }
 
     fun setUserGeminiApi(values: List<String>) = viewModelScope.launch {
         repository.setUserApiKeys(values)
@@ -300,9 +310,17 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
 
     fun resetApiKey() = viewModelScope.launch {
         repository.setUserApiKeys(emptyList())
-        repository.setLlmModel(defaultGeminiModel)
+        repository.setLlmModel(repository.defaultModelOption)
         repository.setFilterTopics(false)
-        if (repository.titlesNum.value.num > 20) repository.setTitlesNum(HeadersNum.NUM_10)
+        val maxServerTitles = RemoteConfigManager.current.clientLimits.maxTitlesServerPool
+        if (repository.titlesNum.value.num > maxServerTitles) {
+            val fallbackNum = HeadersNum.entries.lastOrNull { it.num <= maxServerTitles } ?: HeadersNum.NUM_10
+            repository.setTitlesNum(fallbackNum)
+        }
+    }
+
+    fun openUpdateSheet() {
+        RemoteConfigManager.openUpdateSheetExplicitly()
     }
 
     fun setInnerTime(value: Boolean) = viewModelScope.launch { repository.setInnerTimestamps(value) }
