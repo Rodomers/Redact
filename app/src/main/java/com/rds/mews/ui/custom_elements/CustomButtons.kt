@@ -164,7 +164,8 @@ fun CustomIconButton(
     defaultContentColor: Color = LocalContentColor.current,
     transitionContentColor: Color? = null,
     transitionState: MutableTransitionState<Boolean>? = null,
-    shape: CornerBasedShape? = null
+    shape: CornerBasedShape? = null,
+    customIconContent: (@Composable (Color) -> Unit)? = null
 ) {
     val context = LocalContext.current
 
@@ -233,12 +234,16 @@ fun CustomIconButton(
                 role = Role.Button
             )
     ) {
-        Icon(
-            modifier = iconModifier,
-            imageVector = inputs.icon,
-            contentDescription = null,
-            tint = contentColor
-        )
+        if (customIconContent != null) {
+            customIconContent(contentColor)
+        } else {
+            Icon(
+                modifier = iconModifier,
+                imageVector = inputs.icon,
+                contentDescription = null,
+                tint = contentColor
+            )
+        }
     }
 }
 

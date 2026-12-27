@@ -8,6 +8,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,11 +34,13 @@ fun TimelineMarker(
     isLast: Boolean,
     isRead: Boolean,
     isPinned: Boolean,
+    isSelected: Boolean = false,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier,
     topOffset: Dp = 35.dp
 ) {
     val pinIconSize = 12.dp
-    val targetDotRadius = if (isPinned) 9.dp else 5.dp
+    val showIcon = isPinned || isSelected
+    val targetDotRadius = if (showIcon) 9.dp else 5.dp
 
     val animatedDotRadius by animateDpAsState(
         targetValue = targetDotRadius,
@@ -49,7 +52,7 @@ fun TimelineMarker(
     )
 
     val pinScale by animateFloatAsState(
-        targetValue = if (isPinned) 1f else 0f,
+        targetValue = if (showIcon) 1f else 0f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
@@ -130,9 +133,10 @@ fun TimelineMarker(
 
             if (pinScale > 0f) {
                 val iconTint = if (isRead) dotColor else MaterialTheme.colorScheme.surface
+                val iconVector = if (isSelected) Icons.Default.Check else if (isPinned) Icons.Default.PushPin else Icons.Default.Check
 
                 Icon(
-                    imageVector = Icons.Default.PushPin,
+                    imageVector = iconVector,
                     contentDescription = null,
                     tint = iconTint,
                     modifier = Modifier

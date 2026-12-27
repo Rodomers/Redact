@@ -19,6 +19,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -181,12 +182,28 @@ fun TitlesCard(
     renderPopupOverlay: Boolean = true,
     isSelectedInPane: Boolean = false,
     onBoundsChanged: (Rect) -> Unit = {},
+    isSelected: Boolean = false,
+    isSelectionMode: Boolean = false,
+    onSelectionToggle: () -> Unit = {},
+    onLongClick: (() -> Unit)? = null,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier
 ) {
     var collapsedBounds by remember { mutableStateOf<Rect?>(null) }
     var isPopupReady by remember { mutableStateOf(false) }
     val expansionAnim = remember { Animatable(if (isExpanded && renderPopupOverlay) 1f else 0f) }
     val isRead = title.isRead
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.9f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessLow
+        ),
+        label = "cardPressScale"
+    )
 
     val filteredMediaUrls = remember(dynamicMediaUrls) {
         dynamicMediaUrls?.filter { (it.message?.source?.showMedia ?: false) && it.mediaLink.isNotBlank() }
@@ -244,14 +261,24 @@ fun TitlesCard(
                 onBoundsChanged(bounds)
             }
             .graphicsLayer {
-                scaleX = selectedScale
-                scaleY = selectedScale
+                scaleX = selectedScale * pressScale
+                scaleY = selectedScale * pressScale
             }
             .alpha(if (showPopup && isPopupReady) 0f else 1f)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { if (expandable) onToggleExpanded() },
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    if (isSelectionMode) {
+                        onSelectionToggle()
+                    } else if (expandable) {
+                        onToggleExpanded()
+                    }
+                },
+                onLongClick = {
+                    onLongClick?.invoke()
+                }
+            ),
         shape = Shapes.large,
         color = animatedCardColor,
         border = if (isSelectedInPane) {
@@ -265,6 +292,7 @@ fun TitlesCard(
                 titleSorting = titleSorting,
                 noTime = noTime,
                 isRead = isRead,
+                isSelected = isSelected,
                 onClicked = {},
                 clickableEnabled = false,
                 expansionFraction = 0f
@@ -566,6 +594,7 @@ private fun TitlesHeaderContent(
     titleSorting: TitleSorting,
     noTime: Boolean,
     isRead: Boolean,
+    isSelected: Boolean = false,
     onClicked: () -> Unit,
     clickableEnabled: Boolean = true,
     expansionFraction: Float = 0f,
@@ -619,7 +648,8 @@ private fun TitlesHeaderContent(
                     StatusTimeBadge(
                         eventTime = title.eventTime,
                         isRead = isRead,
-                        isPinned = title.isPinned
+                        isPinned = title.isPinned,
+                        isSelected = isSelected
                     )
                 }
             }

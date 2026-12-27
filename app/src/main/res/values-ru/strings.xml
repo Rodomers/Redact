@@ -162,8 +162,12 @@
     <string name="share_btn_desc">Поделиться</string>
     <string name="ban_btn_desc">Заблокировать</string>
     <string name="mark_as_unread_btn_desc">Не прочитано</string>
+    <string name="mark_as_read_btn_desc">Прочитать</string>
     <string name="pin_btn_desc">Закрепить</string>
     <string name="unpin_btn_desc">Открепить</string>
+    <string name="selected_count">Выбрано: %d</string>
+    <string name="select_all">Выделить всё</string>
+    <string name="deselect_all">Снять выделение</string>
     <string name="source_reset_errors">Сброс ошибок</string>
     <string name="titles_card_background">Предыстория</string>
     <string name="titles_card_continued">Продолжение сюжета</string>

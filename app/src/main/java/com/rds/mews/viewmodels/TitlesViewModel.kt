@@ -415,8 +415,75 @@ class TitlesViewModel(
         }
     }
 
+    fun markTitlesAsRead(ids: Collection<Long>, read: Boolean = true) {
+        if (ids.isEmpty()) return
+        repository.markTitlesAsRead(ids, read)
+        val idSet = ids.toSet()
+        _titleCardStates.update { currentSet ->
+            currentSet.map {
+                if (idSet.contains(it.id)) { it.copy(read = read) }
+                else it
+            }.toSet()
+        }
+    }
+
     fun markTitleAsPinned(id: Long, pinned: Boolean) {
         repository.markTitleAsPinned(id, pinned)
+    }
+
+    fun markTitlesAsPinned(ids: Collection<Long>, pinned: Boolean) {
+        if (ids.isEmpty()) return
+        repository.markTitlesAsPinned(ids, pinned)
+    }
+
+    private val _selectedTitleIds = MutableStateFlow<List<Long>>(emptyList())
+    val selectedTitleIds = _selectedTitleIds.asStateFlow()
+
+    private val _initialAnchorTitleId = MutableStateFlow<Long?>(null)
+    val initialAnchorTitleId = _initialAnchorTitleId.asStateFlow()
+
+    fun toggleTitleSelection(id: Long) {
+        _selectedTitleIds.update { list ->
+            if (list.contains(id)) list - id else list + id
+        }
+        val currentList = _selectedTitleIds.value
+        if (currentList.isEmpty()) {
+            _initialAnchorTitleId.value = null
+        } else if (_initialAnchorTitleId.value == null || !currentList.contains(_initialAnchorTitleId.value)) {
+            _initialAnchorTitleId.value = currentList.firstOrNull()
+        }
+    }
+
+    fun clearTitleSelection() {
+        _selectedTitleIds.value = emptyList()
+        _initialAnchorTitleId.value = null
+    }
+
+    fun selectAllTitles(allIds: Set<Long>) {
+        if (allIds.isNotEmpty() && _selectedTitleIds.value.toSet().containsAll(allIds)) {
+            clearTitleSelection()
+        } else {
+            if (_initialAnchorTitleId.value == null) {
+                _initialAnchorTitleId.value = allIds.firstOrNull()
+            }
+            _selectedTitleIds.value = allIds.toList()
+        }
+    }
+
+    fun markSelectedTitlesAsPinned(pinned: Boolean) {
+        val ids = _selectedTitleIds.value
+        if (ids.isNotEmpty()) {
+            markTitlesAsPinned(ids, pinned)
+            clearTitleSelection()
+        }
+    }
+
+    fun markSelectedTitlesAsRead(read: Boolean) {
+        val ids = _selectedTitleIds.value
+        if (ids.isNotEmpty()) {
+            markTitlesAsRead(ids, read)
+            clearTitleSelection()
+        }
     }
 
     fun setCurrentTitleImage(id: Long, image: Int) {

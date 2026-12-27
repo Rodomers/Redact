@@ -201,3 +201,13 @@ data class IconButtonInputs(
 ) : ButtonInputs
 
 data class MediaWithSource(val mediaLink: String, val message: Message?)
+
+data class SelectionState(
+    val selectedCount: Int,
+    val totalCount: Int,
+    val isFirstPinned: Boolean,
+    val isFirstRead: Boolean,
+    val onToggleSelectAll: () -> Unit,
+    val onPinToggle: () -> Unit,
+    val onReadToggle: () -> Unit
+)

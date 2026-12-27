@@ -155,11 +155,15 @@
     <string name="add">Add</string>
     <string name="change">Change</string>
     <string name="moreVert_btn_desc">More</string>
-    <string name="share_btn_desc">Share"</string>
+    <string name="share_btn_desc">Share</string>
     <string name="ban_btn_desc">Block</string>
     <string name="mark_as_unread_btn_desc">Unread</string>
+    <string name="mark_as_read_btn_desc">Read</string>
     <string name="pin_btn_desc">Pin</string>
     <string name="unpin_btn_desc">Unpin</string>
+    <string name="selected_count">Selected: %d</string>
+    <string name="select_all">Select all</string>
+    <string name="deselect_all">Deselect all</string>
     <string name="source_reset_errors">Reset errors</string>
     <string name="titles_card_background">Background</string>
     <string name="titles_card_continued">To be continued…</string>

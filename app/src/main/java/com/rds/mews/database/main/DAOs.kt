@@ -271,8 +271,30 @@ interface TitleDao {
     @Query("UPDATE titles SET is_read = :isRead WHERE id = :id")
     suspend fun updateReadStatus(id: Long, isRead: Int)
 
+    @Query("UPDATE titles SET is_read = :isRead WHERE id IN (:ids)")
+    suspend fun updateReadStatusForIdsInternal(ids: List<Long>, isRead: Int)
+
+    @Transaction
+    suspend fun updateReadStatusForIds(ids: List<Long>, isRead: Int) {
+        if (ids.isEmpty()) return
+        ids.chunked(500).forEach { chunk ->
+            updateReadStatusForIdsInternal(chunk, isRead)
+        }
+    }
+
     @Query("UPDATE titles SET is_pinned = :isPinned WHERE id = :id")
     suspend fun updatePinnedStatus(id: Long, isPinned: Int)
+
+    @Query("UPDATE titles SET is_pinned = :isPinned WHERE id IN (:ids)")
+    suspend fun updatePinnedStatusForIdsInternal(ids: List<Long>, isPinned: Int)
+
+    @Transaction
+    suspend fun updatePinnedStatusForIds(ids: List<Long>, isPinned: Int) {
+        if (ids.isEmpty()) return
+        ids.chunked(500).forEach { chunk ->
+            updatePinnedStatusForIdsInternal(chunk, isPinned)
+        }
+    }
 
     @Query("INSERT OR IGNORE INTO title_related_map (title_id_1, title_id_2) VALUES (:childId, :parentId)")
     suspend fun linkTopics(childId: Long, parentId: Long)

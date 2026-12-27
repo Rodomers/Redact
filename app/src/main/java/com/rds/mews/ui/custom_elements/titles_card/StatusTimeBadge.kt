@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +37,7 @@ fun StatusTimeBadge(
     eventTime: Long,
     isRead: Boolean,
     isPinned: Boolean,
+    isSelected: Boolean = false,
     dateString: String? = null,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier
 ) {
@@ -45,9 +47,10 @@ fun StatusTimeBadge(
     val targetDotAlpha = if (isRead) 0f else 1f
     val targetSpacerWidth = if (isRead) 0.dp else 6.dp
 
-    val targetPinSize = if (isPinned) 14.dp else 0.dp
-    val targetPinAlpha = if (isPinned) 1f else 0f
-    val targetPinSpacerWidth = if (isPinned) 4.dp else 0.dp
+    val showIcon = isPinned || isSelected
+    val targetPinSize = if (showIcon) 14.dp else 0.dp
+    val targetPinAlpha = if (showIcon) 1f else 0f
+    val targetPinSpacerWidth = if (showIcon) 4.dp else 0.dp
 
     val timeWeight by animateIntAsState(
         targetValue = targetTimeWeight,
@@ -99,9 +102,10 @@ fun StatusTimeBadge(
             Spacer(modifier = Modifier.width(spacerWidth))
         }
 
-        if (isPinned || pinSize > 0.dp) {
+        if (showIcon || pinSize > 0.dp) {
+            val iconVector = if (isSelected) Icons.Default.Check else if (isPinned) Icons.Default.PushPin else Icons.Default.Check
             Icon(
-                imageVector = Icons.Default.PushPin,
+                imageVector = iconVector,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
                 modifier = Modifier

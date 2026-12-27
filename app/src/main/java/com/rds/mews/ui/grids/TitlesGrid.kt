@@ -3,8 +3,11 @@ package com.rds.mews.ui.grids
 import android.annotation.SuppressLint
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,8 +37,14 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -70,14 +79,22 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.roundToIntRect
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rds.mews.R
 import com.rds.mews.core.text.TextSanitizer
+import com.rds.mews.localcore.ArrowPosition
+import com.rds.mews.localcore.IconButtonInputs
 import com.rds.mews.localcore.MediaWithSource
 import com.rds.mews.localcore.SummarizationResult
+import com.rds.mews.localcore.TextButtonInputs
 import com.rds.mews.localcore.TimeDate
 import com.rds.mews.localcore.Title
 import com.rds.mews.localcore.TitleCardStates
@@ -90,7 +107,10 @@ import com.rds.mews.localcore.mapResultToUiResources
 import com.rds.mews.localcore.requestNotificationPermission
 import com.rds.mews.settings_manager.SummarizationErrorType
 import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
+import com.rds.mews.ui.custom_elements.BaseTooltip
 import com.rds.mews.ui.custom_elements.CustomBottomFootnote
+import com.rds.mews.ui.custom_elements.CustomDropdown
+import com.rds.mews.ui.custom_elements.CustomIconButton
 import com.rds.mews.ui.custom_elements.CustomPullToRefreshIndicator
 import com.rds.mews.ui.custom_elements.ExpandableContainer
 import com.rds.mews.ui.custom_elements.TimelineMarker
@@ -108,6 +128,7 @@ import com.rds.mews.viewmodels.TitlesUiEffect
 import com.rds.mews.viewmodels.TitlesViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -166,6 +187,7 @@ fun TitlesScreen(
     val sidePaneOpenAnimated by viewModel.sidePaneOpenAnimated.collectAsStateWithLifecycle()
     val mediaItemBoundsMap by viewModel.mediaItemBounds.collectAsStateWithLifecycle()
     val mediaContainerBoundsMap by viewModel.mediaContainerBounds.collectAsStateWithLifecycle()
+    val selectedTitleIds by viewModel.selectedTitleIds.collectAsStateWithLifecycle()
 
     TitlesGrid(
         lazyGridState = lazyGridState,
@@ -216,7 +238,12 @@ fun TitlesScreen(
         changeGroupState = viewModel::changeGroupState,
         getDateFromUnix = viewModel::getDateFromUnix,
         markTitleAsRead = viewModel::markTitleAsRead,
+        markTitlesAsRead = viewModel::markTitlesAsRead,
         markTitleAsPinned = viewModel::markTitleAsPinned,
+        markTitlesAsPinned = viewModel::markTitlesAsPinned,
+        selectedTitleIds = selectedTitleIds.toSet(),
+        onToggleSelection = viewModel::toggleTitleSelection,
+        onClearSelection = viewModel::clearTitleSelection,
         showGreeting = viewModel::showGreeting,
         lastTitlesUpdateExists = viewModel::lastTitlesUpdateExists,
         onSwitchStoryline = viewModel::switchStorylineAndScroll,
@@ -288,7 +315,12 @@ fun TitlesGrid(
     changeGroupState: (TimeDate) -> Unit,
     getDateFromUnix: (Long) -> TimeDate,
     markTitleAsRead: (Long, Boolean) -> Unit,
+    markTitlesAsRead: (Collection<Long>, Boolean) -> Unit,
     markTitleAsPinned: (Long, Boolean) -> Unit,
+    markTitlesAsPinned: (Collection<Long>, Boolean) -> Unit,
+    selectedTitleIds: Set<Long>,
+    onToggleSelection: (Long) -> Unit,
+    onClearSelection: () -> Unit,
     showGreeting: (Context) -> Unit,
     lastTitlesUpdateExists: () -> Boolean,
     onSwitchStoryline: (Long) -> Unit,
@@ -326,6 +358,12 @@ fun TitlesGrid(
     var blitzOverlayBounds by remember { mutableStateOf<Rect?>(null) }
     var feedScrollJob by remember { mutableStateOf<Job?>(null) }
     var hasRestoredSavedScroll by remember { mutableStateOf(false) }
+
+    val isSelectionMode = selectedTitleIds.isNotEmpty()
+
+    BackHandler(enabled = isSelectionMode) {
+        onClearSelection()
+    }
 
     LaunchedEffect(groupedItems.isNotEmpty()) {
         if (groupedItems.isNotEmpty() && !hasRestoredSavedScroll) {
@@ -659,6 +697,13 @@ fun TitlesGrid(
                             }
                         }
 
+                        val isSelected = selectedTitleIds.contains(item.id)
+                        val haptics = LocalHapticFeedback.current
+                        val toggleSelection = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleSelection(item.id)
+                        }
+
                         ExpandableContainer(
                             visible = groupStates.find { it.group == date }?.expanded ?: true
                         ) {
@@ -673,7 +718,8 @@ fun TitlesGrid(
                                         isFirst = isFirst,
                                         isLast = isLast,
                                         isRead = item.isRead,
-                                        isPinned = item.isPinned
+                                        isPinned = item.isPinned,
+                                        isSelected = isSelected
                                     )
                                 }
 
@@ -731,7 +777,11 @@ fun TitlesGrid(
                                             onUpdateMediaContainerBounds(item.id, bounds)
                                         },
                                         renderPopupOverlay = adaptiveInfo.isCompact && isTitlesTabActive,
-                                        isSelectedInPane = adaptiveInfo.isWideScreen && activeSideTitleId == item.id
+                                        isSelectedInPane = adaptiveInfo.isWideScreen && activeSideTitleId == item.id,
+                                        isSelected = isSelected,
+                                        isSelectionMode = isSelectionMode,
+                                        onSelectionToggle = toggleSelection,
+                                        onLongClick = toggleSelection
                                     )
 
                                     if (isPartiallyObscured) {
@@ -777,6 +827,10 @@ fun TitlesGrid(
                                 }
 
                                 BlitzCarouselRow(
+                                    modifier = Modifier.padding(
+                                        top = if (regularTitles.isEmpty()) verticalArrangement + 4.dp else verticalArrangement - 4.dp,
+                                        bottom = verticalArrangement + 4.dp
+                                    ),
                                     items = blitzTitles,
                                     expandedTitleId = expandedBlitzId,
                                     titlesCardStates = titlesCardStates,
@@ -1088,5 +1142,6 @@ fun TitlesGrid(
                 )
             }
         }
+
     }
 }

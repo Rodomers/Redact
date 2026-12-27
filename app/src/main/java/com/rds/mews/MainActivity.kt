@@ -319,6 +319,37 @@ fun MainScreen() {
                         label = "TabBarMaxWidth"
                     )
 
+                    val selectedTitleIds by titlesViewModel.selectedTitleIds.collectAsStateWithLifecycle()
+                    val initialAnchorTitleId by titlesViewModel.initialAnchorTitleId.collectAsStateWithLifecycle()
+                    val allTitles by titlesViewModel.titles.collectAsStateWithLifecycle()
+                    val groupedTitles by titlesViewModel.groupedTitles.collectAsStateWithLifecycle()
+
+                    val selectionState = remember(selectedTab, selectedTitleIds, initialAnchorTitleId, allTitles, groupedTitles) {
+                        if (selectedTab == TabScreen.Titles && selectedTitleIds.isNotEmpty()) {
+                            val regularTitles = groupedTitles.values.flatten().filter { !it.isBlitz }
+                            val anchorId = initialAnchorTitleId ?: selectedTitleIds.firstOrNull()
+                            val anchorTitle = allTitles.firstOrNull { it.id == anchorId }
+                                ?: regularTitles.firstOrNull { it.id == anchorId }
+                            com.rds.mews.localcore.SelectionState(
+                                selectedCount = selectedTitleIds.size,
+                                totalCount = regularTitles.size,
+                                isFirstPinned = anchorTitle?.isPinned ?: false,
+                                isFirstRead = anchorTitle?.isRead ?: false,
+                                onToggleSelectAll = {
+                                    titlesViewModel.selectAllTitles(regularTitles.map { it.id }.toSet())
+                                },
+                                onPinToggle = {
+                                    val isPinned = anchorTitle?.isPinned ?: false
+                                    titlesViewModel.markSelectedTitlesAsPinned(!isPinned)
+                                },
+                                onReadToggle = {
+                                    val isRead = anchorTitle?.isRead ?: false
+                                    titlesViewModel.markSelectedTitlesAsRead(!isRead)
+                                }
+                            )
+                        } else null
+                    }
+
                     MainContentPager(
                         pagerState = pagerState,
                         tabs = tabs,
@@ -340,7 +371,8 @@ fun MainScreen() {
                         modifier = Modifier
                             .align(BiasAlignment(horizontalBias = tabBarBias, verticalBias = 1f))
                             .widthIn(max = tabBarMaxWidth),
-                        tooltipEvents = MewsRepository.tooltipEvents
+                        tooltipEvents = MewsRepository.tooltipEvents,
+                        selectionState = selectionState
                     )
                 }
             }

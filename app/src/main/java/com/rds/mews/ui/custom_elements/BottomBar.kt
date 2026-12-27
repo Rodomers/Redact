@@ -3,6 +3,7 @@ package com.rds.mews.ui.custom_elements
 import android.annotation.SuppressLint
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -15,14 +16,21 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,15 +42,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.rds.mews.R
+import com.rds.mews.localcore.IconButtonInputs
+import com.rds.mews.localcore.SelectionState
+import com.rds.mews.localcore.TextButtonInputs
+import com.rds.mews.ui.adaptive.LocalAdaptiveLayoutInfo
+import com.rds.mews.ui.theme.Shapes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,17 +90,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
-import com.rds.mews.R
 import com.rds.mews.localcore.TooltipOptions
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.ui.theme.Shapes
@@ -146,6 +166,7 @@ fun MyBottomBar(
     indicatorColor: Color = MaterialTheme.colorScheme.secondaryContainer,
     isBlitzActive: Boolean = false,
     tooltipEvents: Flow<TooltipOptions>,
+    selectionState: SelectionState? = null
 ) {
     var currentTooltipMessage by remember { mutableStateOf<TooltipMessage?>(null) }
 
@@ -216,6 +237,25 @@ fun MyBottomBar(
         }
     }
 
+    var displayedSelectionState by remember { mutableStateOf<SelectionState?>(null) }
+    val isSelectionActive = selectionState != null
+
+    LaunchedEffect(selectionState) {
+        if (selectionState != null) {
+            displayedSelectionState = selectionState
+        }
+    }
+
+    LaunchedEffect(isSelectionActive) {
+        if (isSelectionActive) {
+            showTooltip()
+        } else if (displayedSelectionState != null) {
+            hideTooltip()
+            delay(200.milliseconds)
+            displayedSelectionState = null
+        }
+    }
+
     LaunchedEffect(tooltipEvents) {
         val scope = this
         var delayJob: Job? = null
@@ -261,7 +301,20 @@ fun MyBottomBar(
             contentAlignment = Alignment.BottomCenter
         ) {
             val currentMessage = currentTooltipMessage
-            if (currentMessage != null) {
+            val currentSelectionState = displayedSelectionState ?: selectionState
+            val adaptiveInfo = LocalAdaptiveLayoutInfo.current
+
+            if (currentSelectionState != null) {
+                MassActionsTooltip(
+                    selectionState = currentSelectionState,
+                    revealProgress = tooltipReveal.value,
+                    backgroundColor = backgroundColor,
+                    textColor = MaterialTheme.colorScheme.onSurface,
+                    shape = containerShape,
+                    leftHandedMode = adaptiveInfo.leftHandedMode,
+                    density = density
+                )
+            } else if (currentMessage != null) {
                 TextTooltip(
                     text = formatTooltipMessage(currentMessage),
                     revealProgress = tooltipReveal.value,
@@ -449,3 +502,7 @@ fun BottomBarButton(
         }
     }
 }
+
+
+
+

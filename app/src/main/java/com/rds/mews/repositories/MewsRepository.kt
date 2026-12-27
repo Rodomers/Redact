@@ -664,10 +664,26 @@ object MewsRepository {
         }
     }
 
+    fun markTitlesAsRead(ids: Collection<Long>, read: Boolean = true) {
+        if (ids.isEmpty()) return
+        val statusInt = if (read) 1 else 0
+        externalScope.launch(Dispatchers.IO) {
+            titleDao.updateReadStatusForIds(ids.toList(), statusInt)
+        }
+    }
+
     fun markTitleAsPinned(id: Long, pinned: Boolean) {
         val statusInt = if (pinned) 1 else 0
         externalScope.launch(Dispatchers.IO) {
             titleDao.updatePinnedStatus(id, statusInt)
+        }
+    }
+
+    fun markTitlesAsPinned(ids: Collection<Long>, pinned: Boolean) {
+        if (ids.isEmpty()) return
+        val statusInt = if (pinned) 1 else 0
+        externalScope.launch(Dispatchers.IO) {
+            titleDao.updatePinnedStatusForIds(ids.toList(), statusInt)
         }
     }
 
