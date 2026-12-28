@@ -97,6 +97,7 @@
     <string name="settings_change">Change</string>
     <string name="settings_ignore_optimization">Ignore battery optimization</string>
     <string name="settings_gemini_model">Gemini model</string>
+    <string name="settings_thinking_mode">Thinking</string>
     <string name="settings_enable_proxy">Built-in proxy</string>
     <string name="settings_db_clear">Clear feed</string>
     <string name="settings_db_clear_btn">Clear</string>

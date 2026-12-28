@@ -83,6 +83,7 @@ object MewsRepository {
     lateinit var titlesKeeping: StateFlow<TitlesKeeping>
     lateinit var llmModel: StateFlow<GeminiModelOption>
     lateinit var selectedLlmModel: StateFlow<LlmModelOption>
+    lateinit var modelThinkingLevels: StateFlow<Map<String, String>>
     lateinit var titlesAutoUpdateFrequency: StateFlow<AutoUpdateFrequency>
 
     lateinit var userApiKey: StateFlow<String>
@@ -257,6 +258,7 @@ object MewsRepository {
         useThemesPriority = createSettingFlow( { it.useThemesPriority }, false)
         enableUpdateNotification = createSettingFlow( { it.enableUpdateNotification }, false)
         enableEventsNotification = createSettingFlow( { it.enableBurstNotification }, false )
+        modelThinkingLevels = createSettingFlow({ it.modelThinkingLevels }, emptyMap())
         llmModel = createSettingFlow({ it.llmModel }, defaultModel)
         selectedLlmModel = combine(settingsFlow, RemoteConfigManager.config) { settings, cfg ->
             val desiredId = settings.selectedModelId.ifBlank { settings.llmModel.apiModelName }
@@ -995,6 +997,25 @@ object MewsRepository {
             selectedModelId = newValue.apiModelName,
             llmModel = newValue
         )
+    }
+    fun getThinkingLevelForModel(modelId: String): String? {
+        val params = RemoteConfigManager.current.effectiveLlmParams(modelId)
+        val userSaved = if (::modelThinkingLevels.isInitialized) modelThinkingLevels.value[modelId] else null
+        if (!userSaved.isNullOrBlank() && params.supportedThinkingLevels.any { it.equals(userSaved, ignoreCase = true) }) {
+            return userSaved.trim().lowercase()
+        }
+        return params.thinkingLevel?.lowercase()
+    }
+    fun setThinkingLevelForModel(modelId: String, level: String) = updateSetting { settings ->
+        val normalizedModelId = modelId.trim()
+        val normalizedLevel = level.trim().lowercase()
+        if (normalizedModelId.isBlank() || normalizedLevel.isBlank()) {
+            settings
+        } else {
+            val currentMap = settings.modelThinkingLevels.toMutableMap()
+            currentMap[normalizedModelId] = normalizedLevel
+            settings.copy(modelThinkingLevels = currentMap)
+        }
     }
     fun setTitlesAutoUpdateFrequency(newValue: AutoUpdateFrequency) = updateSetting { it.copy(titlesAutoUpdateFrequency = newValue) }
     fun setUserApiKeys(keys: List<String>) = updateSetting { current ->

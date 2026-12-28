@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
@@ -176,6 +177,60 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = isApiKeyDefault(repository.userApiKey.value)
     )
+
+    val hasCustomApiKeys: StateFlow<Boolean> = repository.userApiKeys.map { keys ->
+        keys.any { it.isNotBlank() && it != repository.DEFAULT_GEMINI_API_KEY && !repository.isLegacyDefaultGeminiKey(it) }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = repository.userApiKeys.value.any { it.isNotBlank() && it != repository.DEFAULT_GEMINI_API_KEY && !repository.isLegacyDefaultGeminiKey(it) }
+    )
+
+    val currentThinkingLevel: StateFlow<String?> = combine(
+        currentLlm,
+        repository.modelThinkingLevels,
+        remoteConfig
+    ) { modelOption, userMap, cfg ->
+        val modelId = modelOption.id
+        val params = cfg.effectiveLlmParams(modelId)
+        val userSaved = userMap[modelId]
+        if (!userSaved.isNullOrBlank() && params.supportedThinkingLevels.any { it.equals(userSaved, ignoreCase = true) }) {
+            userSaved.trim().lowercase()
+        } else {
+            params.thinkingLevel?.lowercase()
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = repository.getThinkingLevelForModel(repository.selectedLlmModel.value.id)
+    )
+
+    val supportedThinkingLevels: StateFlow<List<String>> = combine(
+        currentLlm,
+        remoteConfig
+    ) { modelOption, cfg ->
+        cfg.effectiveLlmParams(modelOption.id).supportedThinkingLevels
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = RemoteConfigManager.current.effectiveLlmParams(repository.selectedLlmModel.value.id).supportedThinkingLevels
+    )
+
+    val thinkingLevelLabels: StateFlow<Map<String, String>> = combine(
+        currentLlm,
+        remoteConfig
+    ) { modelOption, cfg ->
+        cfg.effectiveLlmParams(modelOption.id).thinkingLevelLabels
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = RemoteConfigManager.current.effectiveLlmParams(repository.selectedLlmModel.value.id).thinkingLevelLabels
+    )
+
+    fun setThinkingLevelForCurrentModel(level: String) {
+        val modelId = repository.selectedLlmModel.value.id
+        repository.setThinkingLevelForModel(modelId, level.trim().lowercase())
+    }
 
     val bannedNews = repository.bannedNewsFlow
 

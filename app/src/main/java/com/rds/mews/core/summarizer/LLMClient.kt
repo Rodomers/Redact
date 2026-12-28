@@ -63,6 +63,8 @@ class LLMClient(
     private val rateLimiters = ConcurrentHashMap<String, SmartRateLimiter>()
     private val keyModels = ConcurrentHashMap<String, String>()
     private val exhaustedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val thinkingUnsupportedModels = ConcurrentHashMap.newKeySet<String>()
+    private val rejectedThinkingConfigsByModel = ConcurrentHashMap<String, MutableSet<ThinkingConfig>>()
 
     private val httpClientsByTimeout = ConcurrentHashMap<Long, SharedHttpClient.JdkClient>()
     private val jsonParser = SharedHttpClient.jsonParser
@@ -182,22 +184,60 @@ class LLMClient(
             }
         }
 
-        val config = customConfig ?: GenerationConfig(
+        val activeThinkingLevel = if (isServerPool) {
+            llmParams.thinkingLevel
+        } else {
+            try {
+                MewsRepository.getThinkingLevelForModel(activeModel)
+            } catch (_: Exception) {
+                llmParams.thinkingLevel
+            }
+        }
+
+        val initialThinkingConfig = if (customConfig != null || activeModel in thinkingUnsupportedModels) {
+            null
+        } else {
+            val requested = resolveThinkingConfig(activeThinkingLevel)
+            val rejectedForModel = rejectedThinkingConfigsByModel[activeModel].orEmpty()
+            if (requested != null && requested in rejectedForModel) {
+                nextFallbackThinkingConfig(
+                    failed = requested,
+                    supportedLevels = llmParams.supportedThinkingLevels,
+                    tried = rejectedForModel + requested
+                )
+            } else {
+                requested
+            }
+        }
+
+        var currentConfig = customConfig ?: GenerationConfig(
             temperature = llmParams.temperature,
             maxOutputTokens = llmParams.maxOutputTokens,
-            responseMimeType = "application/json"
+            responseMimeType = "application/json",
+            thinkingConfig = initialThinkingConfig
         )
 
-        val requestBodyObj = GeminiRequest(
-            contents = listOf(ContentInput(parts = listOf(PartInput(prompt)))),
-            generationConfig = config
-        )
-
-        val requestBodyString = try {
-            jsonParser.encodeToString(requestBodyObj)
-        } catch (e: Exception) {
-            throw GeminiException(SummarizationErrorType.JSON_PARSING_FAILED, "Request serialization failed: ${e.message}")
+        fun encodeRequestBody(config: GenerationConfig): String {
+            val requestBodyObj = GeminiRequest(
+                contents = listOf(ContentInput(parts = listOf(PartInput(prompt)))),
+                generationConfig = config
+            )
+            return try {
+                jsonParser.encodeToString(requestBodyObj)
+            } catch (e: Exception) {
+                throw GeminiException(
+                    SummarizationErrorType.JSON_PARSING_FAILED,
+                    "Request serialization failed: ${e.message}"
+                )
+            }
         }
+
+        var requestBodyString = encodeRequestBody(currentConfig)
+        val triedThinkingConfigs = mutableSetOf<ThinkingConfig?>(currentConfig.thinkingConfig)
+        Log.d(
+            TAG,
+            "Sending prompt to model=$activeModel requestedThinking=$activeThinkingLevel effectiveThinkingConfig=${currentConfig.thinkingConfig}"
+        )
 
         var attempt = 0
         var lastException: Exception? = null
@@ -255,7 +295,41 @@ class LLMClient(
                                 )
                             }
                         }
-                        400 -> throw GeminiException(SummarizationErrorType.UNKNOWN_ERROR, "HTTP 400: Content too large or malformed request")
+                        400 -> {
+                            Log.w(TAG, "HTTP 400 from $activeModel (thinkingConfig=${currentConfig.thinkingConfig}): ${responseString.take(500)}")
+                            val failedThinking = currentConfig.thinkingConfig
+                            if (customConfig == null &&
+                                failedThinking != null &&
+                                isThinkingConfigError(responseString)
+                            ) {
+                                val fallbackThinking = if (isThinkingConfigUnsupportedError(responseString)) {
+                                    thinkingUnsupportedModels.add(activeModel)
+                                    null
+                                } else {
+                                    val rejectedForModel = rejectedThinkingConfigsByModel
+                                        .computeIfAbsent(activeModel) { ConcurrentHashMap.newKeySet() }
+                                    rejectedForModel.add(failedThinking)
+                                    nextFallbackThinkingConfig(
+                                        failed = failedThinking,
+                                        supportedLevels = llmParams.supportedThinkingLevels,
+                                        tried = triedThinkingConfigs + rejectedForModel
+                                    )
+                                }
+                                if (triedThinkingConfigs.add(fallbackThinking)) {
+                                    Log.w(
+                                        TAG,
+                                        "ThinkingConfig $failedThinking rejected by $activeModel; retrying with fallback=$fallbackThinking"
+                                    )
+                                    currentConfig = currentConfig.copy(thinkingConfig = fallbackThinking)
+                                    requestBodyString = encodeRequestBody(currentConfig)
+                                    continue
+                                }
+                            }
+                            throw GeminiException(
+                                SummarizationErrorType.UNKNOWN_ERROR,
+                                "HTTP 400: ${responseString.take(200).ifBlank { "Content too large or malformed request" }}"
+                            )
+                        }
                         else -> {
                             val isTransient = responseStatus == 408 || responseStatus in 500..599
                             if (!isTransient || attempt >= maxRetries) {
@@ -307,7 +381,9 @@ class LLMClient(
 
                 val resultText = geminiResponse.candidates?.takeIf { it.isNotEmpty() }
                     ?.flatMap { it.content?.parts ?: emptyList() }
-                    ?.joinToString("\n") { it.text }
+                    ?.filter { it.thought != true }
+                    ?.mapNotNull { it.text?.takeIf { t -> t.isNotBlank() } }
+                    ?.joinToString("\n")
 
                 if (resultText.isNullOrBlank()) {
                     throw GeminiException(SummarizationErrorType.EMPTY_ANSWER, "LLM returned empty or null answer")
@@ -450,6 +526,84 @@ class LLMClient(
             }
             return -1
         }
+        private val THINKING_LEVEL_DESC = listOf("XHIGH", "HIGH", "MEDIUM", "LOW", "MINIMAL")
+
+        internal fun resolveThinkingConfig(level: String?): ThinkingConfig? {
+            val normalized = level?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            return when (normalized) {
+                "off", "none", "disabled" -> null
+                else -> ThinkingConfig(thinkingLevel = normalized.uppercase())
+            }
+        }
+
+        internal fun isThinkingConfigError(responseBody: String): Boolean {
+            if (responseBody.isBlank()) return false
+            val lower = responseBody.lowercase()
+            return lower.contains("thinking_level") ||
+                lower.contains("thinkinglevel") ||
+                lower.contains("thinking_config") ||
+                lower.contains("thinkingconfig") ||
+                lower.contains("thinking_budget") ||
+                lower.contains("thinkingbudget") ||
+                lower.contains("thinking level") ||
+                lower.contains("thinking budget") ||
+                lower.contains("thinking is not supported") ||
+                lower.contains("does not support thinking") ||
+                lower.contains("thinking mode is not enabled")
+        }
+
+        internal fun isThinkingConfigUnsupportedError(responseBody: String): Boolean {
+            if (!isThinkingConfigError(responseBody)) return false
+            val lower = responseBody.lowercase()
+            return lower.contains("unknown name") ||
+                lower.contains("cannot find field") ||
+                lower.contains("unrecognized") ||
+                lower.contains("thinking is not supported") ||
+                lower.contains("does not support thinking") ||
+                lower.contains("thinking mode is not enabled") ||
+                lower.contains("not supported for this model") ||
+                lower.contains("unsupported field")
+        }
+
+        internal fun nextFallbackThinkingConfig(
+            failed: ThinkingConfig?,
+            supportedLevels: List<String> = emptyList(),
+            tried: Set<ThinkingConfig?> = emptySet()
+        ): ThinkingConfig? {
+            if (failed == null) return null
+            val currentLevel = failed.thinkingLevel?.trim()?.uppercase()
+            val candidates = buildList {
+                val serverDesc = supportedLevels
+                    .map { it.trim().uppercase() }
+                    .filter { it.isNotEmpty() && it != "OFF" && it != "NONE" && it != "DISABLED" }
+                    .distinct()
+                    .sortedBy { lvl ->
+                        val idx = THINKING_LEVEL_DESC.indexOf(lvl)
+                        if (idx == -1) THINKING_LEVEL_DESC.size else idx
+                    }
+
+                val currentIdx = currentLevel?.let { THINKING_LEVEL_DESC.indexOf(it) } ?: -1
+                if (currentIdx >= 0) {
+                    addAll(serverDesc.filter { lvl ->
+                        val idx = THINKING_LEVEL_DESC.indexOf(lvl)
+                        idx > currentIdx
+                    })
+                    addAll(THINKING_LEVEL_DESC.drop(currentIdx + 1))
+                } else {
+                    addAll(serverDesc)
+                    addAll(THINKING_LEVEL_DESC)
+                }
+                add("LOW")
+            }.distinct()
+
+            for (candidate in candidates) {
+                val config = ThinkingConfig(thinkingLevel = candidate)
+                if (config != failed && config !in tried) {
+                    return config
+                }
+            }
+            return null
+        }
     }
 
     override fun close() {
@@ -466,10 +620,17 @@ class LLMClient(
     )
 
     @Serializable
+    data class ThinkingConfig(
+        val thinkingLevel: String? = null,
+        val thinkingBudget: Int? = null
+    )
+
+    @Serializable
     data class GenerationConfig(
         val temperature: Double = 0.5,
         val maxOutputTokens: Int? = null,
-        val responseMimeType: String? = null
+        val responseMimeType: String? = null,
+        val thinkingConfig: ThinkingConfig? = null
     )
 
     @Serializable
@@ -502,10 +663,13 @@ class LLMClient(
     )
 
     @Serializable
-    data class Content(val parts: List<Part>)
+    data class Content(val parts: List<Part> = emptyList())
 
     @Serializable
-    data class Part(val text: String)
+    data class Part(
+        val text: String? = null,
+        val thought: Boolean? = null
+    )
 }
 
 suspend fun validateGeminiKey(apiKey: String, enableProxy: Boolean): Boolean {

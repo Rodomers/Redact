@@ -115,7 +115,8 @@ data class AppSettings(
             successTokensCount = 0
         )
     }.toSet(),
-    val dynamicModelBatchInfo: Map<String, DynamicModelBatchConfig> = emptyMap()
+    val dynamicModelBatchInfo: Map<String, DynamicModelBatchConfig> = emptyMap(),
+    val modelThinkingLevels: Map<String, String> = emptyMap()
 )
 
 object AppSettingsSerializer : Serializer<AppSettings> {

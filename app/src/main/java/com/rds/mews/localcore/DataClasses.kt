@@ -138,6 +138,10 @@ data class SettingsUiState(
     val remoteFeedback: RemoteFeedback,
     val updateConfig: RemoteUpdateConfig,
     val isUpdateAvailable: Boolean,
+    val hasCustomApiKeys: Boolean = false,
+    val currentThinkingLevel: String? = null,
+    val supportedThinkingLevels: List<String> = emptyList(),
+    val thinkingLevelLabels: Map<String, String> = emptyMap()
 )
 
 @Immutable
@@ -187,7 +191,8 @@ data class SettingsUiFunctions(
     val setImageCacheSize: (CacheSizeOption) -> Unit,
     val setVideoCacheSize: (CacheSizeOption) -> Unit,
     val setVideoThumbCacheSize: (CacheSizeOption) -> Unit,
-    val openUpdateSheet: () -> Unit
+    val openUpdateSheet: () -> Unit,
+    val setThinkingLevel: (String) -> Unit
 )
 
 data class SourcesGroupState(val group: SourceType, val expanded: Boolean)

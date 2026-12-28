@@ -51,8 +51,18 @@ data class EffectiveLlmParams(
     val minIntervalMs: Long,
     val rateLimitPenaltyMs: Long,
     val maxRetries: Int,
-    val readTimeoutSec: Long
+    val readTimeoutSec: Long,
+    val thinkingLevel: String? = null,
+    val supportedThinkingLevels: List<String> = emptyList(),
+    val thinkingLevelLabels: Map<String, String> = emptyMap()
 )
+
+private fun Map<String, String>.sanitizeThinkingLabels(): Map<String, String> =
+    entries.mapNotNull { (key, value) ->
+        val k = key.trim().lowercase()
+        val v = value.trim()
+        if (k.isNotEmpty() && v.isNotEmpty()) k to v else null
+    }.toMap()
 
 @Serializable
 data class DynamicModelBatchConfig(
@@ -145,13 +155,29 @@ data class RemoteConfig(
     fun effectiveLlmParams(modelId: String): EffectiveLlmParams {
         val model = models.firstOrNull { it.id == modelId }
         val d = llmDefaults.sanitized()
+        val supported = model?.supportedThinkingLevels
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+            .orEmpty()
+        val thinking = model?.thinkingLevel
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { candidate ->
+                candidate.isNotBlank() && (supported.isEmpty() || supported.any { it.equals(candidate, ignoreCase = true) })
+            }
+            ?: supported.firstOrNull()
+        val labels = d.thinkingLevelLabels + model?.thinkingLevelLabels.orEmpty().sanitizeThinkingLabels()
         return EffectiveLlmParams(
             temperature = (model?.temperature ?: d.temperature).safeCoerceIn(0.0, 2.0, d.temperature),
             maxOutputTokens = (model?.maxOutputTokens ?: d.maxOutputTokens).coerceIn(1024, 131072),
             minIntervalMs = (model?.minIntervalMs ?: d.minIntervalMs).coerceIn(200L, 60_000L),
             rateLimitPenaltyMs = (model?.rateLimitPenaltyMs ?: d.rateLimitPenaltyMs).coerceIn(1_000L, 120_000L),
             maxRetries = (model?.maxRetries ?: d.maxRetries).coerceIn(0, 10),
-            readTimeoutSec = (model?.readTimeoutSec ?: d.readTimeoutSec).coerceIn(15L, 300L)
+            readTimeoutSec = (model?.readTimeoutSec ?: d.readTimeoutSec).coerceIn(15L, 300L),
+            thinkingLevel = thinking,
+            supportedThinkingLevels = supported,
+            thinkingLevelLabels = labels
         )
     }
 
@@ -181,7 +207,8 @@ data class RemoteLlmDefaults(
     @SerialName("min_interval_ms") val minIntervalMs: Long = 4500L,
     @SerialName("rate_limit_penalty_ms") val rateLimitPenaltyMs: Long = 15_000L,
     @SerialName("max_retries") val maxRetries: Int = 3,
-    @SerialName("read_timeout_sec") val readTimeoutSec: Long = 90L
+    @SerialName("read_timeout_sec") val readTimeoutSec: Long = 90L,
+    @SerialName("thinking_level_labels") val thinkingLevelLabels: Map<String, String> = emptyMap()
 ) {
     fun sanitized() = copy(
         temperature = temperature.safeCoerceIn(0.0, 2.0, 0.5),
@@ -189,7 +216,8 @@ data class RemoteLlmDefaults(
         minIntervalMs = minIntervalMs.coerceIn(200L, 60_000L),
         rateLimitPenaltyMs = rateLimitPenaltyMs.coerceIn(1_000L, 120_000L),
         maxRetries = maxRetries.coerceIn(0, 10),
-        readTimeoutSec = readTimeoutSec.coerceIn(15L, 300L)
+        readTimeoutSec = readTimeoutSec.coerceIn(15L, 300L),
+        thinkingLevelLabels = thinkingLevelLabels.sanitizeThinkingLabels()
     )
 }
 
@@ -206,18 +234,32 @@ data class RemoteModelConfig(
     @SerialName("min_interval_ms") val minIntervalMs: Long? = null,
     @SerialName("rate_limit_penalty_ms") val rateLimitPenaltyMs: Long? = null,
     @SerialName("max_retries") val maxRetries: Int? = null,
-    @SerialName("read_timeout_sec") val readTimeoutSec: Long? = null
+    @SerialName("read_timeout_sec") val readTimeoutSec: Long? = null,
+    @SerialName("thinking_level") val thinkingLevel: String? = null,
+    @SerialName("supported_thinking_levels") val supportedThinkingLevels: List<String>? = null,
+    @SerialName("thinking_level_labels") val thinkingLevelLabels: Map<String, String>? = null
 ) {
-    fun sanitized() = copy(
-        id = id.trim(),
-        displayName = displayName.trim().ifBlank { id.trim() },
-        temperature = temperature?.takeIf { it.isFinite() }?.coerceIn(0.0, 2.0),
-        maxOutputTokens = maxOutputTokens?.coerceIn(1024, 131072),
-        minIntervalMs = minIntervalMs?.coerceIn(200L, 60_000L),
-        rateLimitPenaltyMs = rateLimitPenaltyMs?.coerceIn(1_000L, 120_000L),
-        maxRetries = maxRetries?.coerceIn(0, 10),
-        readTimeoutSec = readTimeoutSec?.coerceIn(15L, 300L)
-    )
+    fun sanitized(): RemoteModelConfig {
+        val safeSupported = supportedThinkingLevels
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotBlank() }
+            ?.distinct()
+        val safeThinking = thinkingLevel?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+        val safeLabels = thinkingLevelLabels?.sanitizeThinkingLabels()
+        return copy(
+            id = id.trim(),
+            displayName = displayName.trim().ifBlank { id.trim() },
+            temperature = temperature?.takeIf { it.isFinite() }?.coerceIn(0.0, 2.0),
+            maxOutputTokens = maxOutputTokens?.coerceIn(1024, 131072),
+            minIntervalMs = minIntervalMs?.coerceIn(200L, 60_000L),
+            rateLimitPenaltyMs = rateLimitPenaltyMs?.coerceIn(1_000L, 120_000L),
+            maxRetries = maxRetries?.coerceIn(0, 10),
+            readTimeoutSec = readTimeoutSec?.coerceIn(15L, 300L),
+            thinkingLevel = safeThinking,
+            supportedThinkingLevels = safeSupported,
+            thinkingLevelLabels = safeLabels
+        )
+    }
 }
 
 @Serializable

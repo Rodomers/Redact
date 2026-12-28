@@ -152,6 +152,10 @@ fun SettingsScreen(
     val imageCacheSize by viewModel.imageCacheSize.collectAsStateWithLifecycle()
     val videoCacheSize by viewModel.videoCacheSize.collectAsStateWithLifecycle()
     val videoThumbCacheSize by viewModel.videoThumbCacheSize.collectAsStateWithLifecycle()
+    val hasCustomApiKeys by viewModel.hasCustomApiKeys.collectAsStateWithLifecycle()
+    val currentThinkingLevel by viewModel.currentThinkingLevel.collectAsStateWithLifecycle()
+    val supportedThinkingLevels by viewModel.supportedThinkingLevels.collectAsStateWithLifecycle()
+    val thinkingLevelLabels by viewModel.thinkingLevelLabels.collectAsStateWithLifecycle()
 
     val state = SettingsUiState(
         themes = themes,
@@ -207,7 +211,11 @@ fun SettingsScreen(
         cacheSizes = viewModel.cacheSizes,
         remoteFeedback = remoteConfig.feedback,
         updateConfig = remoteConfig.update,
-        isUpdateAvailable = com.rds.mews.core.config.RemoteConfigManager.isUpdateAvailable(remoteConfig)
+        isUpdateAvailable = com.rds.mews.core.config.RemoteConfigManager.isUpdateAvailable(remoteConfig),
+        hasCustomApiKeys = hasCustomApiKeys,
+        currentThinkingLevel = currentThinkingLevel,
+        supportedThinkingLevels = supportedThinkingLevels,
+        thinkingLevelLabels = thinkingLevelLabels
     )
 
     val functions = remember {
@@ -257,7 +265,8 @@ fun SettingsScreen(
             setImageCacheSize = viewModel::setImageCacheSize,
             setVideoCacheSize = viewModel::setVideoCacheSize,
             setVideoThumbCacheSize = viewModel::setVideoThumbCacheSize,
-            openUpdateSheet = viewModel::openUpdateSheet
+            openUpdateSheet = viewModel::openUpdateSheet,
+            setThinkingLevel = viewModel::setThinkingLevelForCurrentModel
         )
     }
 
@@ -968,6 +977,34 @@ fun SettingsGrid(
                             it.id == state.currentLlmModel.id
                         }.coerceAtLeast(0)
                     )
+                }
+            }
+            if (state.hasCustomApiKeys && state.supportedThinkingLevels.isNotEmpty()) {
+                add {
+                    SettingsItem(
+                        text = stringResource(R.string.settings_thinking_mode),
+                        modifier = Modifier.padding(vertical = verticalArrangement)
+                    ) {
+                        val supported = state.supportedThinkingLevels
+                        val labels = state.thinkingLevelLabels
+                        val currentIndex = supported.indexOfFirst {
+                            it.equals(state.currentThinkingLevel, ignoreCase = true)
+                        }.coerceAtLeast(0)
+                        val thinkingButtons = remember(supported, labels, functions) {
+                            supported.map { level ->
+                                val label = labels[level.lowercase()]?.takeIf { it.isNotBlank() } ?: level
+                                label to { functions.setThinkingLevel(level) }
+                            }
+                        }
+                        key(state.currentLlmModel.id, supported, labels) {
+                            DropdownButton(
+                                buttons = thinkingButtons,
+                                density = density,
+                                cornerShape = Shapes.large,
+                                initialSelectedIndex = currentIndex
+                            )
+                        }
+                    }
                 }
             }
         }

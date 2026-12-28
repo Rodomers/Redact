@@ -82,13 +82,18 @@ fun DropdownButton(
     val transitionState = remember { MutableTransitionState(false) }
     transitionState.targetState = isOpen
 
-    var selectedIndex by remember { mutableIntStateOf(initialSelectedIndex.coerceIn(0, buttons.lastIndex)) }
+    val safeInitialIndex = if (buttons.isEmpty()) 0 else initialSelectedIndex.coerceIn(0, buttons.lastIndex)
+    var selectedIndex by remember { mutableIntStateOf(safeInitialIndex) }
 
-    LaunchedEffect(initialSelectedIndex, buttons) {
-        selectedIndex = initialSelectedIndex.coerceIn(0, buttons.lastIndex)
+    LaunchedEffect(safeInitialIndex, buttons.size) {
+        selectedIndex = safeInitialIndex
     }
 
-    val currentText = buttons.getOrNull(selectedIndex)?.first ?: ""
+    val currentText = if (buttons.isEmpty()) {
+        ""
+    } else {
+        buttons.getOrNull(selectedIndex.coerceIn(0, buttons.lastIndex))?.first ?: ""
+    }
     val textStyle = MaterialTheme.typography.bodyLarge
     val verticalTextPadding = 12.dp
 
@@ -103,7 +108,7 @@ fun DropdownButton(
             val listHeightPx = itemHeightPx * visibleCount
             val listHeightDp = listHeightPx.toDp()
 
-            val listContentPaddingPx = (listHeightPx - itemHeightPx) / 2
+            val listContentPaddingPx = ((listHeightPx - itemHeightPx) / 2).coerceAtLeast(0f)
             val listContentPaddingDp = listContentPaddingPx.toDp()
 
             DropdownDimensions(itemHeightDp, listHeightDp, listContentPaddingDp)
@@ -130,6 +135,7 @@ fun DropdownButton(
             modifier = Modifier
                 .fillMaxSize()
                 .clickable(
+                    enabled = buttons.isNotEmpty(),
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) {
@@ -149,8 +155,11 @@ fun DropdownButton(
             }
         }
 
+        LaunchedEffect(buttons.isEmpty()) {
+            if (buttons.isEmpty()) isOpen = false
+        }
 
-        if (isOpen || transitionState.currentState || !transitionState.isIdle) {
+        if (buttons.isNotEmpty() && (isOpen || transitionState.currentState || !transitionState.isIdle)) {
             val popupScope = rememberCoroutineScope()
 
             Popup(

@@ -95,6 +95,7 @@
     <string name="settings_change">Изменить</string>
     <string name="settings_ignore_optimization">Работа в фоне</string>
     <string name="settings_gemini_model">Модель Gemini</string>
+    <string name="settings_thinking_mode">Размышление</string>
     <string name="settings_enable_proxy">Встроенный прокси</string>
     <string name="settings_db_clear">Очистка ленты</string>
     <string name="settings_db_clear_btn">Очистить</string>
