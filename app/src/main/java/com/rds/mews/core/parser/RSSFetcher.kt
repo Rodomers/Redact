@@ -519,7 +519,8 @@ object HtmlExtractorFallback {
 
     data class ExtractedPage(
         val text: String,
-        val mediaUrls: List<String> = emptyList()
+        val mediaUrls: List<String> = emptyList(),
+        val mediaThumbnails: Map<String, String> = emptyMap()
     )
 
     suspend fun fetchPageDetails(
@@ -564,6 +565,7 @@ object HtmlExtractorFallback {
     fun extractPageDetails(rawHtml: String, baseUrl: String): ExtractedPage {
         val doc = Jsoup.parse(rawHtml, baseUrl)
         val mediaUrls = MediaUrlExtractor.extractMediaFromHtml(rawHtml, baseUrl)
+        val mediaThumbnails = MediaUrlExtractor.extractMediaThumbnailsFromHtml(rawHtml, baseUrl)
 
         doc.select("script, style, nav, footer, header, aside, iframe, noscript").remove()
         val contentElement = doc.selectFirst("article")
@@ -571,8 +573,8 @@ object HtmlExtractorFallback {
             ?: doc.selectFirst(".content, .post, .article")
             ?: doc.body()
 
-        val text = contentElement?.text()?.trim() ?: ""
-        return ExtractedPage(text = text, mediaUrls = mediaUrls)
+        val text = contentElement.text().trim()
+        return ExtractedPage(text = text, mediaUrls = mediaUrls, mediaThumbnails = mediaThumbnails)
     }
 
     fun extractCleanArticle(rawHtml: String): String {

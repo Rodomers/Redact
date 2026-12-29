@@ -47,6 +47,20 @@ object MediaUrlExtractor {
         }
     }
 
+    private val VIDEO_EXTENSIONS = setOf("mp4", "webm", "mkv", "mov", "m4v", "3gp", "m3u8")
+
+    fun isGifUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val cleanUrl = url.substringBefore("?").substringBefore("#").lowercase(Locale.ROOT)
+        return cleanUrl.substringAfterLast('.', "") == "gif"
+    }
+
+    private fun isVideoUrlLocal(url: String): Boolean {
+        if (url.isBlank()) return false
+        val cleanUrl = url.substringBefore("?").substringBefore("#").lowercase(Locale.ROOT)
+        return cleanUrl.substringAfterLast('.', "") in VIDEO_EXTENSIONS
+    }
+
     fun isMediaEnclosure(type: String, url: String): Boolean {
         if (url.isBlank()) return false
         val lowerType = type.lowercase(Locale.ROOT)
@@ -148,11 +162,17 @@ object MediaUrlExtractor {
         val groups = LinkedHashMap<String, MutableList<MediaWithSource>>()
 
         for (item in items) {
-            val resolvedUrl = resolveMediaUrl(item.message?.link.orEmpty(), item.mediaLink)
+            val baseUrl = item.message?.link.orEmpty()
+            val resolvedUrl = resolveMediaUrl(baseUrl, item.mediaLink)
             if (resolvedUrl.isBlank()) continue
+            val resolvedThumb = item.thumbnailUrl
+                ?.let { resolveMediaUrl(baseUrl, it) }
+                ?.takeIf { it.isNotBlank() }
             val key = getCanonicalKey(resolvedUrl)
             if (key.isNotBlank()) {
-                groups.getOrPut(key) { mutableListOf() }.add(item.copy(mediaLink = resolvedUrl))
+                groups.getOrPut(key) { mutableListOf() }.add(
+                    item.copy(mediaLink = resolvedUrl, thumbnailUrl = resolvedThumb)
+                )
             }
         }
 
@@ -161,12 +181,72 @@ object MediaUrlExtractor {
             val bestItem = candidateItems.maxByOrNull { item ->
                 val url = item.mediaLink
                 var score = 0
+                if (isVideoUrlLocal(url)) score += 1000
+                else if (isGifUrl(url)) score += 500
+                if (!item.thumbnailUrl.isNullOrBlank()) score += 50
                 if (url.startsWith("https://", ignoreCase = true)) score += 100
                 if (!url.contains(HAS_RESIZE_SUFFIX_REGEX)) score += 200
                 if (!url.contains("?")) score += 10
                 score
             } ?: candidateItems.first()
-            result.add(bestItem)
+            val mergedThumb = bestItem.thumbnailUrl
+                ?: candidateItems.firstNotNullOfOrNull { it.thumbnailUrl }
+            result.add(
+                if (mergedThumb != bestItem.thumbnailUrl) bestItem.copy(thumbnailUrl = mergedThumb) else bestItem
+            )
+        }
+
+        return result
+    }
+
+    fun extractMediaThumbnailsFromHtml(htmlContent: String, baseUrl: String): Map<String, String> {
+        if (htmlContent.isBlank()) return emptyMap()
+        val doc = Jsoup.parse(htmlContent, baseUrl)
+        val result = LinkedHashMap<String, String>()
+
+        for (videoEl in doc.select("video")) {
+            val posterRaw = videoEl.attr("poster")
+            val poster = resolveMediaUrl(baseUrl, posterRaw)
+            if (poster.isBlank() || !isFilterableMedia(poster)) continue
+
+            val directSrc = resolveMediaUrl(baseUrl, extractCandidateUrl(videoEl))
+            if (directSrc.isNotBlank() && isFilterableMedia(directSrc)) {
+                val key = getCanonicalKey(directSrc)
+                if (key.isNotBlank()) result[key] = poster
+            }
+
+            for (sourceEl in videoEl.select("source")) {
+                val sourceSrc = resolveMediaUrl(baseUrl, extractCandidateUrl(sourceEl))
+                if (sourceSrc.isNotBlank() && isFilterableMedia(sourceSrc)) {
+                    val key = getCanonicalKey(sourceSrc)
+                    if (key.isNotBlank()) result[key] = poster
+                }
+            }
+        }
+
+        val ogImage = doc.select(
+            "meta[property=\"og:image\"], meta[property=\"og:image:url\"], meta[property=\"og:image:secure_url\"], " +
+                "meta[name=\"twitter:image\"], meta[name=\"twitter:image:src\"]"
+        ).firstNotNullOfOrNull { meta ->
+            val content = meta.attr("content").ifBlank { meta.attr("value") }
+            resolveMediaUrl(baseUrl, content).takeIf { it.isNotBlank() && isFilterableMedia(it) }
+        }
+
+        if (ogImage != null) {
+            val ogVideos = doc.select(
+                "meta[property=\"og:video\"], meta[property=\"og:video:url\"], meta[property=\"og:video:secure_url\"], " +
+                    "meta[name=\"twitter:player:stream\"]"
+            )
+            for (meta in ogVideos) {
+                val content = meta.attr("content").ifBlank { meta.attr("value") }
+                val videoUrl = resolveMediaUrl(baseUrl, content)
+                if (videoUrl.isNotBlank() && isFilterableMedia(videoUrl)) {
+                    val key = getCanonicalKey(videoUrl)
+                    if (key.isNotBlank() && !result.containsKey(key)) {
+                        result[key] = ogImage
+                    }
+                }
+            }
         }
 
         return result

@@ -213,7 +213,11 @@ data class IconButtonInputs(
     override val toast: String? = null
 ) : ButtonInputs
 
-data class MediaWithSource(val mediaLink: String, val message: Message?)
+data class MediaWithSource(
+    val mediaLink: String,
+    val message: Message?,
+    val thumbnailUrl: String? = null
+)
 
 data class SelectionState(
     val selectedCount: Int,

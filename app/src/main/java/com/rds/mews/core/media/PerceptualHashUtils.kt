@@ -94,4 +94,29 @@ object PerceptualHashUtils {
         val ratio = minDim / maxDim
         return ratio >= 0.85f || (minDim >= 100f && abs(width - height) <= 30)
     }
+
+    @WorkerThread
+    fun isBlackOrFlatFrame(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return true
+        val sample = bitmap.scale(16, 16)
+        return try {
+            val pixels = IntArray(256)
+            sample.getPixels(pixels, 0, 16, 0, 0, 16, 16)
+            var sum = 0.0
+            var sumSq = 0.0
+            for (pixel in pixels) {
+                val luma = getLuminance(pixel).toDouble()
+                sum += luma
+                sumSq += luma * luma
+            }
+            val mean = sum / pixels.size
+            val variance = (sumSq / pixels.size) - (mean * mean)
+            val stdDev = kotlin.math.sqrt(variance.coerceAtLeast(0.0))
+            mean < 18.0 || stdDev < 6.0
+        } finally {
+            if (sample !== bitmap && !sample.isRecycled) {
+                sample.recycle()
+            }
+        }
+    }
 }

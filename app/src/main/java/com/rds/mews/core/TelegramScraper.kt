@@ -232,7 +232,15 @@ class TelegramRssClient {
         return@withContext false
     }
 
-    suspend fun scrapeEmbedMedia(postLink: String): List<String> = withContext(Dispatchers.IO) {
+    data class ScrapedMedia(
+        val url: String,
+        val thumbnailUrl: String? = null
+    )
+
+    suspend fun scrapeEmbedMedia(postLink: String): List<String> =
+        scrapeEmbedMediaWithThumbnails(postLink).map { it.url }
+
+    suspend fun scrapeEmbedMediaWithThumbnails(postLink: String): List<ScrapedMedia> = withContext(Dispatchers.IO) {
         val embedUrl = if (postLink.contains("?")) {
             "$postLink&embed=1"
         } else {
@@ -250,30 +258,45 @@ class TelegramRssClient {
                 )
                 val regex = Regex("""url\(['"]?([^'")]+)['"]?\)""")
 
-                elements.mapNotNull { element ->
-                    val rawUrl = if (
+                val byUrl = LinkedHashMap<String, ScrapedMedia>()
+                for (element in elements) {
+                    val scraped = if (
                         element.hasClass("tgme_widget_message_video_wrap") ||
                         element.hasClass("tgme_widget_message_roundvideo_wrap")
                     ) {
                         val videoElement = element.selectFirst("video[src], video source[src]")
                         val videoSrc = videoElement?.absUrl("src")?.ifBlank { videoElement.attr("src") }.orEmpty()
+                        val thumbStyle = element.selectFirst(
+                            ".tgme_widget_message_video_thumb, .tgme_widget_message_roundvideo_thumb"
+                        )?.attr("style").orEmpty()
+                        val thumbUrl = regex.find(thumbStyle)?.groupValues?.get(1)
+                            ?.let { if (it.startsWith("//")) "https:$it" else it }
+                            ?.takeIf { it.isNotBlank() }
+
                         if (videoSrc.isNotBlank()) {
-                            videoSrc
+                            val normalizedVideo = if (videoSrc.startsWith("//")) "https:$videoSrc" else videoSrc
+                            ScrapedMedia(url = normalizedVideo, thumbnailUrl = thumbUrl)
+                        } else if (thumbUrl != null) {
+                            ScrapedMedia(url = thumbUrl, thumbnailUrl = null)
                         } else {
-                            val thumbStyle = element.selectFirst(
-                                ".tgme_widget_message_video_thumb, .tgme_widget_message_roundvideo_thumb"
-                            )?.attr("style").orEmpty()
-                            regex.find(thumbStyle)?.groupValues?.get(1)
+                            null
                         }
                     } else {
                         val style = element.attr("style")
-                        regex.find(style)?.groupValues?.get(1)
+                        val rawUrl = regex.find(style)?.groupValues?.get(1)
+                            ?.let { if (it.startsWith("//")) "https:$it" else it }
+                            ?.takeIf { it.isNotBlank() }
+                        rawUrl?.let { ScrapedMedia(url = it, thumbnailUrl = null) }
                     }
 
-                    rawUrl?.let { url ->
-                        if (url.startsWith("//")) "https:$url" else url
-                    }?.takeIf { it.isNotBlank() }
-                }.distinct()
+                    if (scraped != null && scraped.url.isNotBlank()) {
+                        val existing = byUrl[scraped.url]
+                        if (existing == null || (existing.thumbnailUrl == null && scraped.thumbnailUrl != null)) {
+                            byUrl[scraped.url] = scraped
+                        }
+                    }
+                }
+                byUrl.values.toList()
             }
         } catch (_: Exception) {
             emptyList()

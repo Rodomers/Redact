@@ -615,11 +615,16 @@ class TitlesViewModel(
         val alreadyLoaded = currentMedia != null && !_failedMediaTitleIds.value.contains(titleId)
 
         val mediaObjects = targetTitle.mediaUrls
+        val messagesById = allMessages.associateBy { it.id }
         val validOriginals = MediaUrlExtractor.deduplicateMediaWithSource(
             mediaObjects.map { media ->
+                val enrichedMessage = media.message?.let { msg ->
+                    if (msg.cleanText.isBlank()) messagesById[msg.id] ?: msg else msg
+                }
                 MediaWithSource(
-                    mediaLink = MediaUrlExtractor.resolveMediaUrl(media.message?.link.orEmpty(), media.mediaLink),
-                    message = media.message
+                    mediaLink = MediaUrlExtractor.resolveMediaUrl(enrichedMessage?.link.orEmpty(), media.mediaLink),
+                    message = enrichedMessage,
+                    thumbnailUrl = media.thumbnailUrl
                 )
             }.filter { it.mediaLink.isNotBlank() }
         )
@@ -657,7 +662,13 @@ class TitlesViewModel(
             val job = viewModelScope.launch {
                 try {
                     val deduped = try {
-                        repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
+                        repository.deduplicateMediaWithDHash(
+                            items = validOriginals,
+                            sourceOccurrenceMap = sourceOccurrenceMap,
+                            onProgress = { liveList ->
+                                _dynamicMediaUrls.update { it + (titleId to liveList) }
+                            }
+                        )
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         validOriginals
@@ -674,14 +685,13 @@ class TitlesViewModel(
 
         val job = viewModelScope.launch {
             try {
-                val scraped = repository.fetchAndCacheMediaForMessages(messagesNeedingScrape)
-                val combined = MediaUrlExtractor.deduplicateMediaWithSource(validOriginals + scraped)
-                val dedupedCombined = try {
-                    repository.deduplicateMediaWithDHash(combined, sourceOccurrenceMap)
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    combined
-                }
+                val dedupedCombined = repository.fetchAndCacheMediaForMessages(
+                    messages = messagesNeedingScrape,
+                    sourceOccurrenceMap = sourceOccurrenceMap,
+                    onProgress = { liveList ->
+                        _dynamicMediaUrls.update { it + (titleId to liveList) }
+                    }
+                )
                 _dynamicMediaUrls.update { currentMap ->
                     currentMap + (titleId to dedupedCombined)
                 }
@@ -689,7 +699,13 @@ class TitlesViewModel(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 val dedupedFallback = try {
-                    repository.deduplicateMediaWithDHash(validOriginals, sourceOccurrenceMap)
+                    repository.deduplicateMediaWithDHash(
+                        items = validOriginals,
+                        sourceOccurrenceMap = sourceOccurrenceMap,
+                        onProgress = { liveList ->
+                            _dynamicMediaUrls.update { it + (titleId to liveList) }
+                        }
+                    )
                 } catch (e2: Exception) {
                     if (e2 is CancellationException) throw e2
                     validOriginals

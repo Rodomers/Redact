@@ -154,6 +154,7 @@ object VideoCacheManager {
     private var simpleCache: SimpleCache? = null
     private val preloadedBytesByUrl = ConcurrentHashMap<String, Long>()
     private val mediaSizesByUrl = ConcurrentHashMap<String, Size>()
+    private val mediaDurationsByUrl = ConcurrentHashMap<String, Long>()
     private val preloadSemaphore = Semaphore(2)
 
     fun updateMaxCacheBytes(maxBytes: Long) {
@@ -172,6 +173,14 @@ object VideoCacheManager {
     }
 
     fun getMediaSize(url: String): Size? = mediaSizesByUrl[url]
+
+    fun recordMediaDuration(url: String, durationMs: Long) {
+        if (url.isNotBlank() && durationMs > 0L) {
+            mediaDurationsByUrl[url] = durationMs
+        }
+    }
+
+    fun getMediaDuration(url: String): Long? = mediaDurationsByUrl[url]
 
     fun getCache(context: Context): SimpleCache {
         return simpleCache ?: synchronized(this) {

@@ -130,6 +130,7 @@ object MewsRepository {
     var isInitialized = false
         private set
     const val SERVER_POOL_KEY_SENTINEL = "__MEWS_SERVER_POOL__"
+    // костыль
     private const val LEGACY_HARDCODED_GEMINI_KEY_SHA256 =
         "d33c5043bb969731cdd08ae6c2d769fae33fee3d632a08ddb5b5030370aecc58"
 
@@ -155,7 +156,10 @@ object MewsRepository {
     val showSummaryTooltip = _showSummaryTooltip.asStateFlow()
 
     private val _tooltipQueue = MutableStateFlow<List<TooltipOptions>>(emptyList())
-    val tooltipEvents: Flow<TooltipOptions> = _tooltipQueue.mapNotNull { it.firstOrNull() }
+    val tooltipEvents: Flow<TooltipOptions> = _tooltipQueue
+        .map { it.firstOrNull() }
+        .distinctUntilChanged()
+        .filterNotNull()
 
     private val tooltipQueueLock = Any()
 
@@ -1135,6 +1139,12 @@ object MewsRepository {
 
             val currentList = _tooltipQueue.value.toMutableList()
 
+            val existingIndex = when {
+                value.isNetworkStatus -> currentList.indexOfFirst { it.isNetworkStatus }
+                value.isServerError -> currentList.indexOfFirst { it.isServerError }
+                else -> -1
+            }
+
             if (value.isServerError) {
                 currentList.removeAll { it.isServerError }
             }
@@ -1143,7 +1153,11 @@ object MewsRepository {
                 currentList.removeAll { it.isNetworkStatus }
             }
 
-            currentList.add(value)
+            if (existingIndex >= 0) {
+                currentList.add(existingIndex.coerceAtMost(currentList.size), value)
+            } else {
+                currentList.add(value)
+            }
             _tooltipQueue.value = currentList
         }
     }
@@ -1385,7 +1399,11 @@ object MewsRepository {
         }
     }
 
-    suspend fun fetchAndCacheMediaForMessages(messages: List<Message>): List<MediaWithSource> = coroutineScope {
+    suspend fun fetchAndCacheMediaForMessages(
+        messages: List<Message>,
+        sourceOccurrenceMap: Map<Long, Int> = emptyMap(),
+        onProgress: ((List<MediaWithSource>) -> Unit)? = null
+    ): List<MediaWithSource> = coroutineScope {
         val telegramLinks = messages.filter { it.link.contains("t.me") }
         val websiteLinks = messages.filter { !it.link.contains("t.me") }
 
@@ -1395,9 +1413,16 @@ object MewsRepository {
                 async(Dispatchers.IO) {
                     try {
                         withTimeoutOrNull(3000L.milliseconds) {
-                            val scraped = scraper.scrapeEmbedMedia(message.link)
+                            val scraped = scraper.scrapeEmbedMediaWithThumbnails(message.link)
                             if (scraped.isNotEmpty()) {
-                                MediaUrlExtractor.deduplicateUrls(scraped).map { url -> MediaWithSource(url, message) }
+                                val raw = scraped.map { media ->
+                                    MediaWithSource(
+                                        mediaLink = media.url,
+                                        message = message,
+                                        thumbnailUrl = media.thumbnailUrl
+                                    )
+                                }
+                                MediaUrlExtractor.deduplicateMediaWithSource(raw)
                             } else emptyList()
                         } ?: emptyList()
                     } catch (e: Exception) {
@@ -1420,8 +1445,16 @@ object MewsRepository {
                             val pageDetails = com.rds.mews.core.parser.HtmlExtractorFallback.fetchPageDetails(getAppContext(), message.link, websiteHttpClient)
                             if (pageDetails != null && pageDetails.mediaUrls.isNotEmpty()) {
                                 val mediaUrls = pageDetails.mediaUrls
+                                val mediaThumbs = pageDetails.mediaThumbnails
                                 messageDao.updateMediaUrls(message.id, mediaUrls)
-                                mediaUrls.map { url -> MediaWithSource(url, message) }
+                                mediaUrls.map { url ->
+                                    val key = MediaUrlExtractor.getCanonicalKey(url)
+                                    MediaWithSource(
+                                        mediaLink = url,
+                                        message = message,
+                                        thumbnailUrl = mediaThumbs[key]
+                                    )
+                                }
                             } else emptyList()
                         } ?: emptyList()
                     } catch (e: Exception) {
@@ -1439,7 +1472,19 @@ object MewsRepository {
         }
 
         val dedupedUrlMedia = MediaUrlExtractor.deduplicateMediaWithSource(scrapedMedia)
-        deduplicateMediaWithDHash(dedupedUrlMedia)
+        if (onProgress != null && dedupedUrlMedia.isNotEmpty()) {
+            onProgress(dedupedUrlMedia)
+        }
+        try {
+            deduplicateMediaWithDHash(
+                items = dedupedUrlMedia,
+                sourceOccurrenceMap = sourceOccurrenceMap,
+                onProgress = onProgress
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            dedupedUrlMedia
+        }
     }
 
     suspend fun fetchSampledHistoricalMediaForSource(sourceId: Long): List<List<String>> = withContext(Dispatchers.IO) {
@@ -1482,13 +1527,15 @@ object MewsRepository {
 
     suspend fun deduplicateMediaWithDHash(
         items: List<MediaWithSource>,
-        sourceOccurrenceMap: Map<Long, Int> = emptyMap()
+        sourceOccurrenceMap: Map<Long, Int> = emptyMap(),
+        onProgress: ((List<MediaWithSource>) -> Unit)? = null
     ): List<MediaWithSource> = withContext(Dispatchers.IO) {
         com.rds.mews.core.media.MediaDeduplicator.filterAndDeduplicateMedia(
             context = getAppContext(),
             items = items,
             sourceOccurrenceInHighlighted = sourceOccurrenceMap,
-            fetchSampledHistoricalMedia = { sourceId -> fetchSampledHistoricalMediaForSource(sourceId) }
+            fetchSampledHistoricalMedia = { sourceId -> fetchSampledHistoricalMediaForSource(sourceId) },
+            onProgress = onProgress
         )
     }
 

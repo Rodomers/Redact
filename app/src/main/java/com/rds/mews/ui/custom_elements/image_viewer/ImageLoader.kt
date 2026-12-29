@@ -31,6 +31,7 @@ import coil.request.Options
 import coil.request.SuccessResult
 import coil.size.Size
 import com.rds.mews.core.media.MediaCacheManager
+import com.rds.mews.core.media.PerceptualHashUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import androidx.core.graphics.scale
 
 private val mediaDownloadClient by lazy { OkHttpClient() }
 
@@ -153,6 +155,12 @@ class VideoThumbnailFetcher(
     private val options: Options
 ) : Fetcher {
 
+    data class VideoFrameData(
+        val bitmap: Bitmap,
+        val durationMs: Long?,
+        val fromDisk: Boolean = false
+    )
+
     companion object {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val inFlightTasks = ConcurrentHashMap<String, Deferred<Bitmap?>>()
@@ -180,6 +188,127 @@ class VideoThumbnailFetcher(
             }
         }
 
+        suspend fun fetchFrameAndDuration(context: Context, url: String): VideoFrameData? {
+            val appContext = context.applicationContext
+            val thumbFile = getThumbFile(appContext, url)
+
+            if (thumbFile.exists() && thumbFile.length() > 0L) {
+                val cachedBitmap = withContext(Dispatchers.IO) {
+                    BitmapFactory.decodeFile(thumbFile.absolutePath)
+                }
+                if (cachedBitmap != null) {
+                    VideoCacheManager.recordMediaSize(
+                        url,
+                        cachedBitmap.width.toFloat(),
+                        cachedBitmap.height.toFloat()
+                    )
+                    return VideoFrameData(
+                        bitmap = cachedBitmap,
+                        durationMs = VideoCacheManager.getMediaDuration(url),
+                        fromDisk = true
+                    )
+                }
+            }
+
+            val deferred = inFlightTasks.computeIfAbsent(url) {
+                scope.async {
+                    try {
+                        if (thumbFile.exists() && thumbFile.length() > 0L) {
+                            BitmapFactory.decodeFile(thumbFile.absolutePath)?.let { return@async it }
+                        }
+
+                        VideoCacheManager.preload(appContext, url, 2L * 1024L * 1024L)
+
+                        val retriever = MediaMetadataRetriever()
+                        val mediaDataSource = CacheBackedMediaDataSource(appContext, url.toUri())
+                        try {
+                            retriever.setDataSource(mediaDataSource)
+                            val durationMs = retriever
+                                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()
+                                ?.takeIf { it > 0L }
+                            if (durationMs != null) {
+                                VideoCacheManager.recordMediaDuration(url, durationMs)
+                            }
+
+                            var rawBitmap = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                ?: retriever.getFrameAtTime(-1L)
+                                ?: return@async null
+
+                            if (PerceptualHashUtils.isBlackOrFlatFrame(rawBitmap) &&
+                                (durationMs == null || durationMs >= 1000L)
+                            ) {
+                                val fallbackFrame = retriever.getFrameAtTime(
+                                    1_000_000L,
+                                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                                )
+                                if (fallbackFrame != null && !PerceptualHashUtils.isBlackOrFlatFrame(fallbackFrame)) {
+                                    rawBitmap = fallbackFrame
+                                }
+                            }
+
+                            val scaledBitmap = scaleBitmapIfNeeded(rawBitmap, 1080)
+
+                            VideoCacheManager.recordMediaSize(
+                                url,
+                                scaledBitmap.width.toFloat(),
+                                scaledBitmap.height.toFloat()
+                            )
+
+                            runCatching {
+                                FileOutputStream(thumbFile).use { out ->
+                                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                                }
+                                MediaCacheManager.enforceThumbnailsCacheLimit(appContext)
+                            }
+
+                            scaledBitmap
+                        } catch (_: Exception) {
+                            null
+                        } finally {
+                            runCatching { retriever.release() }
+                            runCatching { mediaDataSource.close() }
+                        }
+                    } finally {
+                        inFlightTasks.keys.remove(url)
+                    }
+                }
+            }
+
+            val bitmap = deferred.await() ?: return null
+            return VideoFrameData(
+                bitmap = bitmap,
+                durationMs = VideoCacheManager.getMediaDuration(url),
+                fromDisk = false
+            )
+        }
+
+        suspend fun fetchVideoDurationMs(context: Context, url: String): Long? {
+            VideoCacheManager.getMediaDuration(url)?.let { return it }
+            val appContext = context.applicationContext
+            return withContext(Dispatchers.IO) {
+                VideoCacheManager.preload(appContext, url, 1L * 1024L * 1024L)
+                val retriever = MediaMetadataRetriever()
+                val mediaDataSource = CacheBackedMediaDataSource(appContext, url.toUri())
+                try {
+                    retriever.setDataSource(mediaDataSource)
+                    val durationMs = retriever
+                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L }
+                    if (durationMs != null) {
+                        VideoCacheManager.recordMediaDuration(url, durationMs)
+                    }
+                    durationMs
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    runCatching { retriever.release() }
+                    runCatching { mediaDataSource.close() }
+                }
+            }
+        }
+
         private fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int): Bitmap {
             val width = bitmap.width
             val height = bitmap.height
@@ -194,83 +323,17 @@ class VideoThumbnailFetcher(
                 targetHeight = maxDimension
                 targetWidth = (maxDimension * ratio).toInt().coerceAtLeast(1)
             }
-            return Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+            return bitmap.scale(targetWidth, targetHeight)
         }
     }
 
     override suspend fun fetch(): FetchResult {
-        val appContext = options.context.applicationContext
-        val thumbFile = getThumbFile(appContext, url)
-
-        if (thumbFile.exists() && thumbFile.length() > 0L) {
-            val cachedBitmap = withContext(Dispatchers.IO) {
-                BitmapFactory.decodeFile(thumbFile.absolutePath)
-            }
-            if (cachedBitmap != null) {
-                VideoCacheManager.recordMediaSize(
-                    url,
-                    cachedBitmap.width.toFloat(),
-                    cachedBitmap.height.toFloat()
-                )
-                return DrawableResult(
-                    drawable = cachedBitmap.toDrawable(options.context.resources),
-                    isSampled = true,
-                    dataSource = DataSource.DISK
-                )
-            }
-        }
-
-        val deferred = inFlightTasks.computeIfAbsent(url) {
-            scope.async {
-                try {
-                    if (thumbFile.exists() && thumbFile.length() > 0L) {
-                        BitmapFactory.decodeFile(thumbFile.absolutePath)?.let { return@async it }
-                    }
-
-                    VideoCacheManager.preload(appContext, url, 2L * 1024L * 1024L)
-
-                    val retriever = MediaMetadataRetriever()
-                    val mediaDataSource = CacheBackedMediaDataSource(appContext, Uri.parse(url))
-                    try {
-                        retriever.setDataSource(mediaDataSource)
-                        val rawBitmap = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                            ?: retriever.getFrameAtTime(-1L)
-                            ?: return@async null
-
-                        val scaledBitmap = scaleBitmapIfNeeded(rawBitmap, 1080)
-
-                        VideoCacheManager.recordMediaSize(
-                            url,
-                            scaledBitmap.width.toFloat(),
-                            scaledBitmap.height.toFloat()
-                        )
-
-                        runCatching {
-                            FileOutputStream(thumbFile).use { out ->
-                                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
-                            }
-                            MediaCacheManager.enforceThumbnailsCacheLimit(appContext)
-                        }
-
-                        scaledBitmap
-                    } catch (_: Exception) {
-                        null
-                    } finally {
-                        runCatching { retriever.release() }
-                        runCatching { mediaDataSource.close() }
-                    }
-                } finally {
-                    inFlightTasks.remove(url)
-                }
-            }
-        }
-
-        val bitmap = deferred.await()
+        val frameData = fetchFrameAndDuration(options.context.applicationContext, url)
             ?: throw IllegalStateException("Failed to extract video thumbnail for $url")
         return DrawableResult(
-            drawable = bitmap.toDrawable(options.context.resources),
+            drawable = frameData.bitmap.toDrawable(options.context.resources),
             isSampled = true,
-            dataSource = DataSource.NETWORK
+            dataSource = if (frameData.fromDisk) DataSource.DISK else DataSource.NETWORK
         )
     }
 

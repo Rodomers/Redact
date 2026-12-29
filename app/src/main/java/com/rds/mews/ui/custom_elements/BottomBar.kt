@@ -99,10 +99,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.rds.mews.localcore.TooltipOptions
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.ui.theme.Shapes
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -257,24 +257,16 @@ fun MyBottomBar(
     }
 
     LaunchedEffect(tooltipEvents) {
-        val scope = this
-        var delayJob: Job? = null
-
-        tooltipEvents.collect { option ->
+        tooltipEvents.collectLatest { option ->
             val message = resolveTooltipMessage(option) ?: run {
                 MewsRepository.consumeTooltip(option)
-                return@collect
+                return@collectLatest
             }
 
             currentTooltipMessage = message
             showTooltip()
 
-            delayJob?.cancel()
-            val job = scope.launch {
-                delay(message.durationMs.milliseconds)
-            }
-            delayJob = job
-            job.join()
+            delay(message.durationMs.milliseconds)
 
             hideTooltip()
             delay(200.milliseconds)
