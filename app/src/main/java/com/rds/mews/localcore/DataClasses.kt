@@ -46,8 +46,6 @@ data class Title(
     var keywords: List<String> = emptyList(),
     var parentId: Long? = null,
     var childId: Long? = null,
-    var relatedTitle: String? = null,
-    var relatedSnippet: String? = null,
     var storyDepth: Int = 0,
     var mediaUrls: List<MediaWithSource> = emptyList()
 )

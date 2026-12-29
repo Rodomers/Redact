@@ -19,6 +19,7 @@
     </plurals>
     <string name="tooltip_server_unavailable">Everything is fine, but server is unavailable…</string>
     <string name="tooltip_server_feed_lag">Server feed for \"%s\" is not updating…</string>
+    <string name="tooltip_model_high_demand">Model \"%s\" is unavailable (high demand) and is not currently used.</string>
 
     <string name="source_type_telegram">Telegram</string>
     <string name="source_type_rss">Sites and RSS-feeds</string>
@@ -169,6 +170,10 @@
     <string name="titles_card_background">Background</string>
     <string name="titles_card_continued">To be continued…</string>
     <string name="titles_card_release">Release to read more</string>
+    <string name="titles_card_swipe_up_continued">Swipe up for continuation</string>
+    <string name="titles_card_swipe_down_continued">Swipe down for continuation</string>
+    <string name="titles_card_swipe_up_background">Swipe up for background</string>
+    <string name="titles_card_swipe_down_background">Swipe down for background</string>
     <plurals name="titles_card_sources">
         <item quantity="one">%d message</item>
         <item quantity="other">%d messages</item>
@@ -236,6 +241,9 @@
     <string name="err_header_quota">G A M E  O V E R</string>
     <string name="err_text_quota">Daily Gemini API limit reached. Try again tomorrow or change the key.</string>
     <string name="err_btn_quota">OK</string>
+    <string name="err_header_high_demand">High Demand</string>
+    <string name="err_text_high_demand">The selected Gemini model is currently experiencing high demand. Try again later or switch models.</string>
+    <string name="err_btn_high_demand">OK</string>
     <string name="err_header_blocked">Censorship</string>
     <string name="err_text_blocked">The AI refused to process this topic due to safety concerns.</string>
     <string name="err_btn_blocked">I see</string>

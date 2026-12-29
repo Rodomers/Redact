@@ -271,6 +271,9 @@ fun mapResultToUiResources(result: SummarizationResult): IntList {
                 SummarizationErrorType.QUOTA_EXCEEDED ->
                     intListOf(R.string.err_header_quota, R.string.err_text_quota, R.string.err_btn_quota)
 
+                SummarizationErrorType.HIGH_DEMAND ->
+                    intListOf(R.string.err_header_high_demand, R.string.err_text_high_demand, R.string.err_btn_high_demand)
+
                 SummarizationErrorType.CONTENT_BLOCKED ->
                     intListOf(R.string.err_header_blocked, R.string.err_text_blocked, R.string.err_btn_blocked)
 

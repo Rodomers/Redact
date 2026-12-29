@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +40,8 @@ fun StatusTimeBadge(
     isPinned: Boolean,
     isSelected: Boolean = false,
     dateString: String? = null,
+    prefixText: String? = null,
+    prefixIcon: ImageVector? = null,
     @SuppressLint("ModifierParameter") modifier: Modifier = Modifier
 ) {
     val targetTimeWeight = if (isRead) 400 else 700
@@ -85,6 +88,13 @@ fun StatusTimeBadge(
         label = "statusTimeBadgePinSpacerWidth"
     )
 
+    val formattedTime = if (dateString != null) {
+        "$dateString ${getFormattedTimeUnix(eventTime)}"
+    } else {
+        getFormattedTimeUnix(eventTime)
+    }
+    val textSize = if (prefixText != null) 13.sp else 14.sp
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
@@ -115,16 +125,49 @@ fun StatusTimeBadge(
             Spacer(modifier = Modifier.width(pinSpacerWidth))
         }
 
-        Text(
-            text = if (dateString != null) "$dateString ${getFormattedTimeUnix(eventTime)}"
-                    else getFormattedTimeUnix(eventTime),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
-            fontSize = 14.sp,
-            fontWeight = FontWeight(timeWeight),
-            textAlign = TextAlign.Left,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        if (prefixIcon != null) {
+            Icon(
+                imageVector = prefixIcon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+        }
+
+        if (prefixText != null) {
+            Text(
+                text = prefixText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+                fontSize = textSize,
+                fontWeight = FontWeight(timeWeight),
+                textAlign = TextAlign.Left,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Text(
+                text = " • $formattedTime",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha * 0.72f),
+                fontSize = textSize,
+                fontWeight = FontWeight(timeWeight),
+                textAlign = TextAlign.Left,
+                maxLines = 1,
+                softWrap = false
+            )
+        } else {
+            Text(
+                text = formattedTime,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha),
+                fontSize = textSize,
+                fontWeight = FontWeight(timeWeight),
+                textAlign = TextAlign.Left,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

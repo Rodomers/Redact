@@ -4,6 +4,8 @@ import android.util.Log
 import com.rds.mews.core.SharedHttpClient
 import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.core.gateway.GatewayAuthManager
+import com.rds.mews.localcore.GeminiModelOption
+import com.rds.mews.localcore.TooltipOptions
 import com.rds.mews.repositories.MewsRepository
 import com.rds.mews.settings_manager.GeminiException
 import com.rds.mews.settings_manager.SummarizationErrorType
@@ -18,8 +20,9 @@ import kotlinx.serialization.Serializable
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 import java.io.Closeable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -63,6 +66,8 @@ class LLMClient(
     private val rateLimiters = ConcurrentHashMap<String, SmartRateLimiter>()
     private val keyModels = ConcurrentHashMap<String, String>()
     private val exhaustedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val unavailableModels = ConcurrentHashMap.newKeySet<String>()
+    private val highDemandFailuresByModel = ConcurrentHashMap<String, AtomicInteger>()
     private val thinkingUnsupportedModels = ConcurrentHashMap.newKeySet<String>()
     private val rejectedThinkingConfigsByModel = ConcurrentHashMap<String, MutableSet<ThinkingConfig>>()
 
@@ -114,16 +119,20 @@ class LLMClient(
         val activeModel = getModelForKey(effectiveKey)
         val currentIndex = models.indexOfFirst { it == activeModel }
 
-        if (currentIndex > 0) {
-            val nextModel = models[currentIndex - 1]
-            keyModels[effectiveKey] = nextModel
-            if (effectiveKey == apiKey) {
-                currentModelApiName = nextModel
-                currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
+        val nextModel = when {
+            currentIndex > 0 -> {
+                ((currentIndex - 1) downTo 0)
+                    .map { models[it] }
+                    .firstOrNull { it !in unavailableModels }
             }
-            return true
-        } else if (currentIndex == -1 && models.isNotEmpty()) {
-            val nextModel = models.first()
+            currentIndex == -1 && models.isNotEmpty() -> {
+                models.firstOrNull { it !in unavailableModels }
+            }
+            else -> null
+        }
+
+        if (nextModel != null) {
+            Log.i(TAG, "Switching model from $activeModel to $nextModel")
             keyModels[effectiveKey] = nextModel
             if (effectiveKey == apiKey) {
                 currentModelApiName = nextModel
@@ -233,7 +242,7 @@ class LLMClient(
         }
 
         var requestBodyString = encodeRequestBody(currentConfig)
-        val triedThinkingConfigs = mutableSetOf<ThinkingConfig?>(currentConfig.thinkingConfig)
+        val triedThinkingConfigs = mutableSetOf(currentConfig.thinkingConfig)
         Log.d(
             TAG,
             "Sending prompt to model=$activeModel requestedThinking=$activeThinkingLevel effectiveThinkingConfig=${currentConfig.thinkingConfig}"
@@ -243,6 +252,12 @@ class LLMClient(
         var lastException: Exception? = null
 
         while (attempt <= maxRetries) {
+            if (activeModel in unavailableModels) {
+                throw GeminiException(
+                    SummarizationErrorType.HIGH_DEMAND,
+                    "Model $activeModel is temporarily unavailable due to high demand"
+                )
+            }
             try {
                 limiter.waitIfNeeded()
 
@@ -278,6 +293,7 @@ class LLMClient(
                             continue
                         }
                         429 -> {
+                            Log.w(TAG, "HTTP 429 from $activeModel (attempt $attempt/$maxRetries): ${responseString.take(500)}")
                             handle429Error(responseString, attempt, maxRetries, llmParams.rateLimitPenaltyMs, limiter)
                             attempt++
                             continue
@@ -331,10 +347,42 @@ class LLMClient(
                             )
                         }
                         else -> {
+                            Log.w(
+                                TAG,
+                                "HTTP $responseStatus from $activeModel (attempt $attempt/$maxRetries, thinkingConfig=${currentConfig.thinkingConfig}): ${responseString.take(500)}"
+                            )
+                            val isHighDemand = isHighDemandError(responseStatus, responseString)
+                            if (isHighDemand) {
+                                val highDemandThreshold = maxRetries.coerceAtLeast(1)
+                                val failures = highDemandFailuresByModel
+                                    .computeIfAbsent(activeModel) { AtomicInteger(0) }
+                                    .incrementAndGet()
+                                Log.w(
+                                    TAG,
+                                    "High demand error $failures/$highDemandThreshold for model=$activeModel"
+                                )
+                                if (failures >= highDemandThreshold || activeModel in unavailableModels) {
+                                    if (unavailableModels.add(activeModel)) {
+                                        val displayModel = resolveModelDisplayName(activeModel)
+                                        try {
+                                            if (MewsRepository.isInitialized) {
+                                                MewsRepository.setTooltipState(
+                                                    TooltipOptions.ModelHighDemand(displayModel)
+                                                )
+                                            }
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                    throw GeminiException(
+                                        SummarizationErrorType.HIGH_DEMAND,
+                                        "HTTP 503 high demand ($failures failures): ${responseString.take(200)}"
+                                    )
+                                }
+                            }
                             val isTransient = responseStatus == 408 || responseStatus in 500..599
                             if (!isTransient || attempt >= maxRetries) {
                                 throw GeminiException(
-                                    SummarizationErrorType.UNKNOWN_ERROR,
+                                    if (isHighDemand) SummarizationErrorType.HIGH_DEMAND else SummarizationErrorType.UNKNOWN_ERROR,
                                     "HTTP $responseStatus: ${responseString.take(200)}"
                                 )
                             }
@@ -388,6 +436,7 @@ class LLMClient(
                 if (resultText.isNullOrBlank()) {
                     throw GeminiException(SummarizationErrorType.EMPTY_ANSWER, "LLM returned empty or null answer")
                 }
+                highDemandFailuresByModel[activeModel]?.set(0)
                 return resultText
 
             } catch (e: GeminiException) {
@@ -450,6 +499,18 @@ class LLMClient(
     fun safeParseJsonObject(str: String): JSONObject? = Companion.safeParseJsonObject(str)
 
     companion object {
+        internal fun isHighDemandError(status: Int, responseBody: String): Boolean {
+            return status == 503 && (responseBody.contains("high demand", ignoreCase = true) ||
+                    responseBody.contains("overloaded", ignoreCase = true))
+        }
+
+        private fun resolveModelDisplayName(modelId: String): String {
+            return RemoteConfigManager.current.enabledModelOptions()
+                .firstOrNull { it.id == modelId }?.displayName
+                ?: GeminiModelOption.entries.firstOrNull { it.apiModelName == modelId }?.displayedName
+                ?: modelId
+        }
+
         fun safeParseJsonArray(str: String): Pair<JSONArray, Boolean> {
             val len = str.length
             var cursor = 0

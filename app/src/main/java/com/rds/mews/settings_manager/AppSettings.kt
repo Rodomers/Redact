@@ -35,6 +35,7 @@ enum class SummarizationErrorType {
     NO_NETWORK,
     API_KEY_INVALID,
     QUOTA_EXCEEDED,
+    HIGH_DEMAND,
     CONTENT_BLOCKED,
     SMALL_INTERVAL,
     UNKNOWN_ERROR

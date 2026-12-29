@@ -18,6 +18,7 @@
     </plurals>
     <string name="tooltip_server_unavailable">Всё хорошо, вот только сервер недоступен…</string>
     <string name="tooltip_server_feed_lag">Сервер делает вид, что «%s» не существует…</string>
+    <string name="tooltip_model_high_demand">Модель %s временно недоступна из-за высокой нагрузки. Переключаюсь…</string>
 
     <string name="source_type_telegram">Telegram</string>
     <string name="source_type_rss">Сайты и RSS-ленты</string>
@@ -173,6 +174,10 @@
     <string name="titles_card_background">Предыстория</string>
     <string name="titles_card_continued">Продолжение сюжета</string>
     <string name="titles_card_release">Отпустите для перехода</string>
+    <string name="titles_card_swipe_up_continued">Проведите вверх для продолжения сюжета</string>
+    <string name="titles_card_swipe_down_continued">Проведите вниз для продолжения сюжета</string>
+    <string name="titles_card_swipe_up_background">Проведите вверх для предыстории</string>
+    <string name="titles_card_swipe_down_background">Проведите вниз для предыстории</string>
     <plurals name="titles_card_sources">
         <item quantity="one">%d сообщение</item>
         <item quantity="few">%d сообщения</item>
@@ -245,6 +250,9 @@
     <string name="err_header_quota">В С Ё</string>
     <string name="err_text_quota">Исчерпан дневной лимит использования Gemini API. Попробуйте завтра или смените ключ.</string>
     <string name="err_btn_quota">Ок</string>
+    <string name="err_header_high_demand">Высокая нагрузка</string>
+    <string name="err_text_high_demand">Выбранная модель Gemini сейчас перегружена. Попробуйте позже или выберите другую модель.</string>
+    <string name="err_btn_high_demand">Ок</string>
     <string name="err_header_blocked">CENSORED</string>
     <string name="err_text_blocked">Нейросеть отказалась обрабатывать одну из тем по соображениям безопасности.\nМожете попробовать другую модель.</string>
     <string name="err_btn_blocked">Ясно</string>

@@ -18,7 +18,6 @@ import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.core.media.MediaCacheManager
 import com.rds.mews.core.media.MediaUrlExtractor
-import com.rds.mews.core.media.PerceptualHashUtils
 import com.rds.mews.core.parser.SourceResolver
 import com.rds.mews.core.summarizer.NewsSummarizer
 import com.rds.mews.database.main.AppDatabase
@@ -42,7 +41,6 @@ import com.rds.mews.database.main.ThemesDao
 import com.rds.mews.ui.custom_elements.TabScreen
 import com.rds.mews.workers.AlarmScheduler
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import java.util.Calendar
@@ -168,6 +166,9 @@ object MewsRepository {
 
     private val TooltipOptions.isNetworkStatus: Boolean
         get() = this is TooltipOptions.IsOffline || this is TooltipOptions.IsOnline
+
+    private val TooltipOptions.isModelHighDemand: Boolean
+        get() = this is TooltipOptions.ModelHighDemand
 
     const val CURRENT_THEME = "current_theme"
     const val IS_MONET = "is_monet"
@@ -466,8 +467,6 @@ object MewsRepository {
                                 keywords = entity.keywords,
                                 parentId = parent?.id,
                                 childId = child?.id,
-                                relatedTitle = child?.title,
-                                relatedSnippet = "${TextSanitizer.sanitize(child?.summary ?: "").take(120)}...",
                                 storyDepth = depth,
                                 mediaUrls = mediaUrlsList
                             )
@@ -1142,6 +1141,7 @@ object MewsRepository {
             val existingIndex = when {
                 value.isNetworkStatus -> currentList.indexOfFirst { it.isNetworkStatus }
                 value.isServerError -> currentList.indexOfFirst { it.isServerError }
+                value.isModelHighDemand -> currentList.indexOfFirst { it.isModelHighDemand }
                 else -> -1
             }
 
@@ -1151,6 +1151,10 @@ object MewsRepository {
 
             if (value.isNetworkStatus) {
                 currentList.removeAll { it.isNetworkStatus }
+            }
+
+            if (value.isModelHighDemand) {
+                currentList.removeAll { it.isModelHighDemand }
             }
 
             if (existingIndex >= 0) {
@@ -1195,8 +1199,18 @@ object MewsRepository {
     }
 
     fun saveLastError(failure: SummarizationResult.Failure) {
-        if (failure.type == SummarizationErrorType.JOB_CANCELLED && _stoppedManually.value) _stoppedManually.value = false
-        else externalScope.launch { settingsManager.saveLastError(failure) }
+        if (failure.type == SummarizationErrorType.JOB_CANCELLED && _stoppedManually.value) {
+            _stoppedManually.value = false
+        } else if (failure.type == SummarizationErrorType.HIGH_DEMAND) {
+            val displayModel = try {
+                selectedLlmModel.value.displayName
+            } catch (_: Exception) {
+                "Gemini"
+            }
+            setTooltipState(TooltipOptions.ModelHighDemand(displayModel))
+        } else {
+            externalScope.launch { settingsManager.saveLastError(failure) }
+        }
     }
 
     fun clearError() {

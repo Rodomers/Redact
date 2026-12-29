@@ -97,6 +97,7 @@ class LLMExecutionManager(
                             } catch (e: GeminiException) {
                                 val isFatal = e.errorType in listOf(
                                     SummarizationErrorType.QUOTA_EXCEEDED,
+                                    SummarizationErrorType.HIGH_DEMAND,
                                     SummarizationErrorType.API_KEY_INVALID,
                                     SummarizationErrorType.NO_NETWORK,
                                     SummarizationErrorType.NO_NEWS_TO_ANALYZE,
@@ -105,7 +106,8 @@ class LLMExecutionManager(
 
                                 if (isFatal) {
                                     when (e.errorType) {
-                                        SummarizationErrorType.QUOTA_EXCEEDED -> {
+                                        SummarizationErrorType.QUOTA_EXCEEDED,
+                                        SummarizationErrorType.HIGH_DEMAND -> {
                                             stateMutex.withLock {
                                                 val switched = llmClient.switchToFallbackModel(workerKey)
                                                 queue.addFirst(current)

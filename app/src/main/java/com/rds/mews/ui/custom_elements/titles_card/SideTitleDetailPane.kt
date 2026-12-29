@@ -4,6 +4,9 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -26,28 +29,47 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
+import androidx.compose.ui.zIndex
 import com.rds.mews.localcore.MediaWithSource
+import com.rds.mews.localcore.TimeDate
 import com.rds.mews.localcore.Title
 import com.rds.mews.localcore.TitleCardStates
 import com.rds.mews.localcore.TitleSorting
 import com.rds.mews.ui.theme.Shapes
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 @Composable
 fun SideTitleDetailPane(
     activeTitle: Title?,
+    titlesById: Map<Long, Title>,
     orderedTitleIds: List<Long>,
     paneBoundsInParent: Rect,
     leftHandedMode: Boolean,
@@ -60,6 +82,7 @@ fun SideTitleDetailPane(
     innerTime: Boolean,
     showSnippets: Boolean,
     sanitizeCopiedText: Boolean,
+    getDateFromUnix: (Long) -> TimeDate,
     hasPrevious: Boolean,
     hasNext: Boolean,
     hasAnimatedOpen: Boolean,
@@ -259,61 +282,329 @@ fun SideTitleDetailPane(
                     pageCount = { 2 }
                 )
                 val scrollState = rememberScrollState()
+                val haptics = LocalHapticFeedback.current
+                val coroutineScope = rememberCoroutineScope()
 
-                Surface(
+                val (topRelated, bottomRelated) = remember(title, titleSorting, titlesById, statesById) {
+                    resolveRelatedTitles(
+                        currentTitle = title,
+                        titleSorting = titleSorting,
+                        titlesById = titlesById,
+                        statesById = statesById
+                    )
+                }
+
+                var pullOffset by remember(title.id) { mutableFloatStateOf(0f) }
+                var hasTriggeredHaptic by remember(title.id) { mutableStateOf(false) }
+                var pullReturnJob by remember(title.id) { mutableStateOf<Job?>(null) }
+
+                val defaultPlaqueHeightPx = with(density) { 132.dp.toPx() }
+                var cardHeightPx by remember(title.id) { mutableFloatStateOf(paneHeightPx * 0.65f) }
+                var topPlaqueHeightPx by remember(title.id, topRelated?.title?.id) {
+                    mutableFloatStateOf(defaultPlaqueHeightPx)
+                }
+                var bottomPlaqueHeightPx by remember(title.id, bottomRelated?.title?.id) {
+                    mutableFloatStateOf(defaultPlaqueHeightPx)
+                }
+
+                val switchThresholdPx = with(density) { 90.dp.toPx() }
+                val maxPullPx = with(density) { 135.dp.toPx() }
+                val plaqueGapPx = with(density) { 10.dp.toPx() }
+                val edgeTolerancePx = with(density) { 4.dp.toPx() }
+
+                val isTextPage = pagerState.currentPage == 0
+                val isPullingTop by remember { derivedStateOf { pullOffset > 2f } }
+                val isPullingBottom by remember { derivedStateOf { pullOffset < -2f } }
+
+                val isScrollable by remember(scrollState) {
+                    derivedStateOf {
+                        scrollState.maxValue != Int.MAX_VALUE && scrollState.maxValue > edgeTolerancePx * 2f
+                    }
+                }
+                val isAtTop by remember(scrollState, isScrollable, edgeTolerancePx) {
+                    derivedStateOf {
+                        !isScrollable || scrollState.value <= edgeTolerancePx
+                    }
+                }
+                val isAtBottom by remember(scrollState, isScrollable, edgeTolerancePx) {
+                    derivedStateOf {
+                        if (!isScrollable) true
+                        else scrollState.maxValue != Int.MAX_VALUE &&
+                            (scrollState.maxValue - scrollState.value) <= edgeTolerancePx
+                    }
+                }
+
+                val bothPlaquesFit = topRelated != null && bottomRelated != null &&
+                    (topPlaqueHeightPx + plaqueGapPx + cardHeightPx + plaqueGapPx + bottomPlaqueHeightPx) <= paneHeightPx
+
+                val showTopPlaque = isTextPage && topRelated != null && (
+                    isPullingTop ||
+                    (!isPullingBottom && isAtTop && (bothPlaquesFit || isScrollable || bottomRelated == null))
+                )
+                val showBottomPlaque = isTextPage && bottomRelated != null && (
+                    isPullingBottom ||
+                    (!isPullingTop && isAtBottom)
+                )
+
+                val centeredCardTop = (paneHeightPx - cardHeightPx) / 2f
+                val targetCardTop = when {
+                    showTopPlaque && showBottomPlaque -> {
+                        val stackH = topPlaqueHeightPx + plaqueGapPx + cardHeightPx + plaqueGapPx + bottomPlaqueHeightPx
+                        val stackTop = (paneHeightPx - stackH) / 2f
+                        stackTop + topPlaqueHeightPx + plaqueGapPx
+                    }
+                    showBottomPlaque -> {
+                        val stackH = cardHeightPx + plaqueGapPx + bottomPlaqueHeightPx
+                        val idealTop = (paneHeightPx - stackH) / 2f
+                        val maxTop = paneHeightPx - bottomPlaqueHeightPx - plaqueGapPx - cardHeightPx
+                        min(idealTop, maxTop)
+                    }
+                    showTopPlaque -> {
+                        val stackH = topPlaqueHeightPx + plaqueGapPx + cardHeightPx
+                        val idealStackTop = (paneHeightPx - stackH) / 2f
+                        val actualStackTop = max(idealStackTop, 0f)
+                        actualStackTop + topPlaqueHeightPx + plaqueGapPx
+                    }
+                    else -> centeredCardTop
+                }
+
+                val animatedCardTop by animateFloatAsState(
+                    targetValue = targetCardTop,
+                    animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow),
+                    label = "sideCardTop"
+                )
+                val topPlaqueVisibility by animateFloatAsState(
+                    targetValue = if (showTopPlaque) 1f else 0f,
+                    animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow),
+                    label = "sideTopPlaqueVis"
+                )
+                val bottomPlaqueVisibility by animateFloatAsState(
+                    targetValue = if (showBottomPlaque) 1f else 0f,
+                    animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow),
+                    label = "sideBottomPlaqueVis"
+                )
+
+                fun springPullBack() {
+                    pullReturnJob?.cancel()
+                    pullReturnJob = coroutineScope.launch {
+                        hasTriggeredHaptic = false
+                        animate(
+                            initialValue = pullOffset,
+                            targetValue = 0f,
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
+                        ) { value, _ -> pullOffset = value }
+                    }
+                }
+
+                fun updatePull(newValue: Float) {
+                    pullReturnJob?.cancel()
+                    pullOffset = newValue
+                    val crossed = abs(pullOffset) >= switchThresholdPx
+                    if (crossed && !hasTriggeredHaptic) {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        hasTriggeredHaptic = true
+                    } else if (!crossed) {
+                        hasTriggeredHaptic = false
+                    }
+                }
+
+                fun finishPull() {
+                    if (topRelated != null && pullOffset >= switchThresholdPx) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        pullOffset = 0f
+                        hasTriggeredHaptic = false
+                        onSwitchStoryline(topRelated.title.id)
+                    } else if (bottomRelated != null && pullOffset <= -switchThresholdPx) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        pullOffset = 0f
+                        hasTriggeredHaptic = false
+                        onSwitchStoryline(bottomRelated.title.id)
+                    } else if (pullOffset != 0f) {
+                        springPullBack()
+                    }
+                }
+
+                val nestedScrollConnection = remember(topRelated?.title?.id, bottomRelated?.title?.id) {
+                    object : NestedScrollConnection {
+                        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                            if (topRelated == null && bottomRelated == null) return Offset.Zero
+                            if (pullOffset > 0f && available.y < 0f) {
+                                val consumed = available.y.coerceAtLeast(-pullOffset)
+                                updatePull(pullOffset + consumed)
+                                return Offset(0f, consumed)
+                            }
+                            if (pullOffset < 0f && available.y > 0f) {
+                                val consumed = available.y.coerceAtMost(-pullOffset)
+                                updatePull(pullOffset + consumed)
+                                return Offset(0f, consumed)
+                            }
+                            return Offset.Zero
+                        }
+
+                        override fun onPostScroll(
+                            consumed: Offset,
+                            available: Offset,
+                            source: NestedScrollSource
+                        ): Offset {
+                            if (source != NestedScrollSource.UserInput) return Offset.Zero
+                            if (available.y > 0f && topRelated != null) {
+                                updatePull((pullOffset + available.y * 0.4f).coerceAtMost(maxPullPx))
+                                return Offset(0f, available.y)
+                            }
+                            if (available.y < 0f && bottomRelated != null) {
+                                updatePull((pullOffset + available.y * 0.4f).coerceAtLeast(-maxPullPx))
+                                return Offset(0f, available.y)
+                            }
+                            return Offset.Zero
+                        }
+
+                        override suspend fun onPreFling(available: Velocity): Velocity {
+                            if (pullOffset != 0f) {
+                                finishPull()
+                                return available
+                            }
+                            return Velocity.Zero
+                        }
+                    }
+                }
+
+                val topPlaqueRestingTop = animatedCardTop - plaqueGapPx - topPlaqueHeightPx
+                val topPlaqueBaseTop = lerp(
+                    animatedCardTop - topPlaqueHeightPx * 0.65f,
+                    topPlaqueRestingTop,
+                    topPlaqueVisibility
+                )
+
+                val bottomPlaqueRestingTop = animatedCardTop + cardHeightPx + plaqueGapPx
+                val bottomPlaqueBaseTop = lerp(
+                    animatedCardTop + cardHeightPx - bottomPlaqueHeightPx * 0.35f,
+                    bottomPlaqueRestingTop,
+                    bottomPlaqueVisibility
+                )
+
+                Box(
                     modifier = Modifier
                         .width(cardWidthDp)
-                        .heightIn(max = maxCardHeightDp)
-                        .wrapContentHeight()
-                        .clickable(
-                            indication = null,
-                            interactionSource = remember { MutableInteractionSource() },
-                            enabled = true
-                        ) {},
-                    shape = Shapes.large,
-                    color = cardSurfaceColor,
-                    shadowElevation = 0.dp
+                        .height(maxCardHeightDp)
                 ) {
-                    ExpandedCardContent(
-                        title = title,
-                        titleSorting = titleSorting,
-                        sources = statesItem?.sources,
-                        changeSourceState = changeSourceState,
-                        onSwitchStoryline = onSwitchStoryline,
-                        onBanTheme = onBanTheme,
-                        onMarkAsUnread = { onMarkAsUnread(title.id) },
-                        onMarkAsPinned = { isPinned -> onMarkAsPinned(title.id, isPinned) },
-                        pagerState = pagerState,
-                        rememberPage = { page -> rememberCardPage(title.id, page) },
-                        onCollapse = {},
-                        maxHeight = maxCardHeightDp,
-                        contentAlpha = 1f,
-                        targetWidth = cardWidthDp,
-                        expansionProgress = 1f,
-                        originalNoTime = !innerTime,
-                        showSnippet = showSnippets,
-                        isRead = statesItem?.read ?: title.isRead,
-                        headerStartColor = MaterialTheme.colorScheme.secondaryContainer,
-                        dynamicMediaUrls = filteredMedia,
-                        onLoadMediaUrls = { onLoadMediaUrls(title.id) },
-                        currentImage = currentImg,
-                        onImageChanged = { page -> onImageChanged(title.id, page) },
-                        sanitizeCopiedText = sanitizeCopiedText,
-                        scrollState = scrollState,
-                        collapsedBounds = cardBounds,
-                        clickedImageIndex = clickedImageIndex,
-                        onImageClicked = { page -> onImageClicked(title.id, page) },
-                        onMediaItemBoundsChanged = { page, bounds ->
-                            onMediaItemBoundsChanged(title.id, page, bounds)
-                        },
-                        onMediaContainerBoundsChanged = { bounds ->
-                            onMediaContainerBoundsChanged(title.id, bounds)
-                        },
-                        wrapContentHeight = true,
-                        allowCollapseOnHeaderClick = false,
-                        animateContentEntrance = false,
-                        surfaceColor = cardSurfaceColor
-                    )
+                    if (topRelated != null && topPlaqueVisibility > 0.01f) {
+                        val scale = 0.96f + 0.04f * topPlaqueVisibility
+                        RelatedStoryPlaque(
+                            related = topRelated,
+                            position = RelatedPlaquePosition.TOP,
+                            getDateFromUnix = getDateFromUnix,
+                            pullProgressProvider = { (pullOffset / switchThresholdPx).coerceAtLeast(0f) },
+                            onDragDelta = { delta ->
+                                updatePull((pullOffset + delta * 0.5f).coerceIn(0f, maxPullPx))
+                            },
+                            onDragStopped = { _ -> finishPull() },
+                            modifier = Modifier
+                                .zIndex(if (isPullingTop) 2f else 0.5f)
+                                .width(cardWidthDp)
+                                .onSizeChanged { size ->
+                                    if (size.height > 0) topPlaqueHeightPx = size.height.toFloat()
+                                }
+                                .graphicsLayer {
+                                    translationY = topPlaqueBaseTop + pullOffset.coerceAtLeast(0f)
+                                    scaleX = scale
+                                    scaleY = scale
+                                    alpha = topPlaqueVisibility
+                                }
+                        )
+                    }
+
+                    if (bottomRelated != null && bottomPlaqueVisibility > 0.01f) {
+                        val scale = 0.96f + 0.04f * bottomPlaqueVisibility
+                        RelatedStoryPlaque(
+                            related = bottomRelated,
+                            position = RelatedPlaquePosition.BOTTOM,
+                            getDateFromUnix = getDateFromUnix,
+                            pullProgressProvider = { (-pullOffset / switchThresholdPx).coerceAtLeast(0f) },
+                            onDragDelta = { delta ->
+                                updatePull((pullOffset + delta * 0.5f).coerceIn(-maxPullPx, 0f))
+                            },
+                            onDragStopped = { _ -> finishPull() },
+                            modifier = Modifier
+                                .zIndex(if (isPullingBottom) 2f else 0.5f)
+                                .width(cardWidthDp)
+                                .onSizeChanged { size ->
+                                    if (size.height > 0) bottomPlaqueHeightPx = size.height.toFloat()
+                                }
+                                .graphicsLayer {
+                                    translationY = bottomPlaqueBaseTop + pullOffset.coerceAtMost(0f)
+                                    scaleX = scale
+                                    scaleY = scale
+                                    alpha = bottomPlaqueVisibility
+                                }
+                        )
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .zIndex(1f)
+                            .width(cardWidthDp)
+                            .heightIn(max = maxCardHeightDp)
+                            .wrapContentHeight()
+                            .onSizeChanged { size ->
+                                if (size.height > 0) cardHeightPx = size.height.toFloat()
+                            }
+                            .graphicsLayer {
+                                val dragFraction = (abs(pullOffset) / switchThresholdPx).coerceIn(0f, 1f)
+                                val visualScale = 1f - 0.025f * dragFraction
+                                translationY = animatedCardTop + pullOffset * 0.85f
+                                scaleX = visualScale
+                                scaleY = visualScale
+                            }
+                            .clickable(
+                                indication = null,
+                                interactionSource = remember { MutableInteractionSource() },
+                                enabled = true
+                            ) {},
+                        shape = Shapes.large,
+                        color = cardSurfaceColor,
+                        shadowElevation = 0.dp
+                    ) {
+                        ExpandedCardContent(
+                            title = title,
+                            titleSorting = titleSorting,
+                            sources = statesItem?.sources,
+                            changeSourceState = changeSourceState,
+                            onBanTheme = onBanTheme,
+                            onMarkAsUnread = { onMarkAsUnread(title.id) },
+                            onMarkAsPinned = { isPinned -> onMarkAsPinned(title.id, isPinned) },
+                            pagerState = pagerState,
+                            rememberPage = { page -> rememberCardPage(title.id, page) },
+                            onCollapse = {},
+                            maxHeight = maxCardHeightDp,
+                            contentAlpha = 1f,
+                            targetWidth = cardWidthDp,
+                            expansionProgress = 1f,
+                            originalNoTime = !innerTime,
+                            showSnippet = showSnippets,
+                            isRead = statesItem?.read ?: title.isRead,
+                            headerStartColor = MaterialTheme.colorScheme.secondaryContainer,
+                            dynamicMediaUrls = filteredMedia,
+                            onLoadMediaUrls = { onLoadMediaUrls(title.id) },
+                            currentImage = currentImg,
+                            onImageChanged = { page -> onImageChanged(title.id, page) },
+                            sanitizeCopiedText = sanitizeCopiedText,
+                            scrollState = scrollState,
+                            collapsedBounds = cardBounds,
+                            clickedImageIndex = clickedImageIndex,
+                            onImageClicked = { page -> onImageClicked(title.id, page) },
+                            onMediaItemBoundsChanged = { page, bounds ->
+                                onMediaItemBoundsChanged(title.id, page, bounds)
+                            },
+                            onMediaContainerBoundsChanged = { bounds ->
+                                onMediaContainerBoundsChanged(title.id, bounds)
+                            },
+                            externalNestedScrollConnection = nestedScrollConnection,
+                            wrapContentHeight = true,
+                            allowCollapseOnHeaderClick = false,
+                            animateContentEntrance = false,
+                            surfaceColor = cardSurfaceColor
+                        )
+                    }
                 }
             }
         }

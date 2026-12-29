@@ -267,4 +267,10 @@ sealed class TooltipOptions(val id: Int, val duration: Long) {
     data class ServerFeedLag(
         val sourceName: String
     ) : TooltipOptions(8, 5000)
+
+    @Serializable
+    @SerialName("MODEL_HIGH_DEMAND")
+    data class ModelHighDemand(
+        val modelName: String
+    ) : TooltipOptions(9, 3000)
 }

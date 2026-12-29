@@ -33,6 +33,7 @@ import com.rds.mews.settings_manager.SummarizationErrorType
 import com.rds.mews.ui.custom_elements.image_viewer.SharedVideoPlayerController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -114,9 +115,13 @@ class TitlesViewModel(
     private val _titles = MutableStateFlow<List<Title>>(emptyList())
     val titles = _titles.asStateFlow()
 
+    private val _allTitlesById = MutableStateFlow<Map<Long, Title>>(emptyMap())
+    val allTitlesById: StateFlow<Map<Long, Title>> = _allTitlesById.asStateFlow()
+
     private val _failedMediaTitleIds = MutableStateFlow<Set<Long>>(emptySet())
 
     private val activeScrapeJobs = ConcurrentHashMap<Long, Job>()
+    private var prioritizedMediaJob: Job? = null
 
     val isRefreshing: StateFlow<Boolean> = repository.updatingTitles
     val expandSources: StateFlow<Boolean> = repository.expandSources
@@ -210,6 +215,18 @@ class TitlesViewModel(
     var savedScrollOffset: Int = 0
         private set
 
+    private val cardScrollPositions = mutableMapOf<Long, Int>()
+
+    fun getCardScrollPosition(id: Long): Int = cardScrollPositions[id] ?: 0
+
+    fun saveCardScrollPosition(id: Long, offset: Int) {
+        if (offset > 0) {
+            cardScrollPositions[id] = offset
+        } else {
+            cardScrollPositions.remove(id)
+        }
+    }
+
     fun saveFeedScrollPosition(index: Int, offset: Int) {
         savedScrollIndex = index
         savedScrollOffset = offset
@@ -244,41 +261,30 @@ class TitlesViewModel(
         _scrollEvents.tryEmit(TitlesScrollEvent.ScrollToItem(targetIndex, animated = true))
     }
 
-    fun switchStorylineAndScroll(targetTitleId: Long) {
-        viewModelScope.launch {
-            val groups = groupedTitles.value
-            var globalIndex = 0
-            var targetGridIndex = -1
-            var targetGroup: TimeDate? = null
+    fun switchStoryline(targetTitleId: Long) {
+        selectTitleExpanded(targetTitleId)
+        val target = _allTitlesById.value[targetTitleId] ?: _titles.value.find { it.id == targetTitleId }
+        preloadMediaPrioritized(
+            primaryId = targetTitleId,
+            relatedIds = listOfNotNull(target?.parentId, target?.childId)
+        )
+    }
 
-            for ((groupDate, titlesInDate) in groups) {
-                globalIndex++
-                val regularTitles = titlesInDate.filter { !it.isBlitz }
-                val hasBlitz = titlesInDate.any { it.isBlitz }
-                val indexInGroup = regularTitles.indexOfFirst { it.id == targetTitleId }
-                if (indexInGroup != -1) {
-                    targetGridIndex = globalIndex + indexInGroup
-                    targetGroup = groupDate
-                    break
-                }
-                globalIndex += regularTitles.size + if (hasBlitz) 1 else 0
-            }
-
-            if (targetGridIndex != -1) {
-                if (targetGroup != null && _groupStates.value[targetGroup] == false) {
-                    changeGroupState(targetGroup)
-                    delay(200.milliseconds)
-                }
-
-                val currentState = _titleCardStates.value.find { it.id == targetTitleId }
-
-                val finalIndex = targetGridIndex.coerceAtLeast(0)
-                _scrollEvents.tryEmit(TitlesScrollEvent.ScrollToItem(finalIndex, animated = true))
-                delay(450.milliseconds)
-                if (currentState?.expanded != true) {
-                    selectTitleExpanded(targetTitleId)
-                }
-            }
+    fun preloadMediaPrioritized(
+        primaryId: Long,
+        relatedIds: List<Long>,
+        secondaryIds: List<Long> = emptyList()
+    ) {
+        prioritizedMediaJob?.cancel()
+        prioritizedMediaJob = viewModelScope.launch {
+            startLoadDynamicMediaUrls(primaryId)?.join()
+            val distinctRelated = relatedIds.distinct().filter { it != primaryId }
+            val relatedJobs = distinctRelated.mapNotNull { startLoadDynamicMediaUrls(it) }
+            relatedJobs.joinAll()
+            secondaryIds
+                .distinct()
+                .filter { it != primaryId && it !in distinctRelated }
+                .forEach { startLoadDynamicMediaUrls(it) }
         }
     }
 
@@ -365,7 +371,7 @@ class TitlesViewModel(
     }
 
     fun selectTitleExpanded(id: Long) {
-        val target = _titles.value.find { it.id == id }
+        val target = _allTitlesById.value[id] ?: _titles.value.find { it.id == id }
         if (target?.isBlitz == true) return
         _expandedBlitzId.value = null
         _titleCardStates.update { currentSet ->
@@ -600,13 +606,17 @@ class TitlesViewModel(
     }
 
     fun loadDynamicMediaUrls(titleId: Long, fromZero: Boolean = false) {
+        startLoadDynamicMediaUrls(titleId, fromZero)
+    }
+
+    private fun startLoadDynamicMediaUrls(titleId: Long, fromZero: Boolean = false): Job? {
         if (fromZero) {
             activeScrapeJobs.remove(titleId)?.cancel()
             _dynamicMediaUrls.update { it - titleId }
             _failedMediaTitleIds.update { it - titleId }
         }
 
-        val targetTitle = _titles.value.find { it.id == titleId } ?: return
+        val targetTitle = _allTitlesById.value[titleId] ?: _titles.value.find { it.id == titleId } ?: return null
         val targetState = _titleCardStates.value.find { it.id == titleId }
         val sources = targetState?.sources
         val allMessages = sources?.flatMap { it.messages } ?: emptyList()
@@ -630,7 +640,7 @@ class TitlesViewModel(
         )
 
         if (!fromZero && alreadyLoaded) {
-            return
+            return activeScrapeJobs[titleId]
         }
 
         val messagesNeedingScrape = if (validOriginals.isNotEmpty()) {
@@ -654,8 +664,8 @@ class TitlesViewModel(
             }
         }
 
-        if (activeScrapeJobs[titleId]?.isActive == true) {
-            return
+        activeScrapeJobs[titleId]?.takeIf { it.isActive }?.let { activeJob ->
+            return activeJob
         }
 
         if (messagesNeedingScrape.isEmpty()) {
@@ -680,7 +690,7 @@ class TitlesViewModel(
                 }
             }
             activeScrapeJobs[titleId] = job
-            return
+            return job
         }
 
         val job = viewModelScope.launch {
@@ -723,6 +733,7 @@ class TitlesViewModel(
             }
         }
         activeScrapeJobs[titleId] = job
+        return job
     }
 
     fun clearErr() {
@@ -801,14 +812,32 @@ class TitlesViewModel(
                 }
                 _titles.value = combinedTitles
 
-                val activeIds = combinedTitles.mapTo(HashSet()) { it.id }
+                val storylineCandidates = titleListFromDb
+                    .filter { it.status == TitleStatus.DEFAULT.statusId || it.status == TitleStatus.ARCHIVED.statusId }
+                    .associateBy { it.id }
+                val visitedIds = combinedTitles.mapTo(HashSet()) { it.id }
+                val storylineExtras = mutableListOf<Title>()
+                val pending = ArrayDeque(combinedTitles)
+                while (pending.isNotEmpty()) {
+                    val current = pending.removeFirst()
+                    for (relatedId in listOfNotNull(current.parentId, current.childId)) {
+                        if (!visitedIds.add(relatedId)) continue
+                        val related = storylineCandidates[relatedId] ?: continue
+                        storylineExtras += related
+                        pending += related
+                    }
+                }
+                val stateTitles = combinedTitles + storylineExtras
+                _allTitlesById.value = stateTitles.associateBy { it.id }
+
+                val activeIds = stateTitles.mapTo(HashSet()) { it.id }
                 cachedMessagesByTitleId.keys.retainAll(activeIds)
 
                 val isExpandChanged = lastExpandSources != currentExpandSources
                 lastExpandSources = currentExpandSources
 
-                val resolvedMessagesMap = HashMap<Long, List<com.rds.mews.localcore.Message>?>(combinedTitles.size)
-                for (title in combinedTitles) {
+                val resolvedMessagesMap = HashMap<Long, List<com.rds.mews.localcore.Message>?>(stateTitles.size)
+                for (title in stateTitles) {
                     val cached = cachedMessagesByTitleId[title.id]
                     val messages = if (cached != null && cached.first == title.ids) {
                         cached.second
@@ -823,7 +852,7 @@ class TitlesViewModel(
                 _titleCardStates.update { currentStates ->
                     val oldStatesMap = currentStates.associateBy { it.id }
 
-                    combinedTitles.map { title ->
+                    stateTitles.map { title ->
                         val oldState = oldStatesMap[title.id]
                         val messages = resolvedMessagesMap[title.id]
 

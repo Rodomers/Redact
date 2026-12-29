@@ -136,6 +136,11 @@ private fun resolveTooltipMessage(option: TooltipOptions): TooltipMessage? = whe
         durationMs = option.duration,
         additionalString = option.sourceName
     )
+    is TooltipOptions.ModelHighDemand -> TooltipMessage(
+        textRes = R.string.tooltip_model_high_demand,
+        durationMs = option.duration,
+        additionalString = option.modelName
+    )
     TooltipOptions.Default -> null
 }
 
