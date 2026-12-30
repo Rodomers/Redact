@@ -6,16 +6,15 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.grid.LazyGridItemSpanScope
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridScope
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
@@ -104,6 +103,7 @@ fun CustomHeaderContent(
                 )
             )
             .padding(start = 2.dp, top = 8.dp, bottom = animatedBottomPadding, end = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         CustomTextButton(
@@ -116,11 +116,12 @@ fun CustomHeaderContent(
             enabled = expandable,
             defaultBackgroundColor = btnColor,
             shape = shape,
-            modifier = Modifier.fillMaxHeight(),
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .fillMaxHeight()
+                .padding(end = if (expandable) 8.dp else 0.dp),
             blurIfDisabled = false
         )
-
-        Spacer(modifier = Modifier.weight(1f))
 
         if (expandable) {
             CustomIconButton(

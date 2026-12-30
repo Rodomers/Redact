@@ -50,6 +50,7 @@
     <string name="settings_chapter_llm">Нейросеть</string>
     <string name="settings_chapter_additional">Дополнительные</string>
     <string name="settings_chapter_data_storage">Данные и память</string>
+    <string name="settings_chapter_update">Обновления</string>
     <string name="settings_image_cache_size">Кэш фото</string>
     <string name="settings_video_cache_size">Кэш видео</string>
     <string name="settings_video_thumb_cache_size">Кэш превью видео</string>
@@ -289,12 +290,12 @@
     <string name="app_update_notification_text">Нажмите, чтобы посмотреть изменения и скачать обновление</string>
     <string name="broadcast_notification_channel">Сообщения от разработчика</string>
     <string name="update_sheet_title">Доступно обновление</string>
-    <string name="update_sheet_title_version">Обновление %s</string>
-    <string name="update_sheet_later">Потом</string>
+    <string name="update_sheet_title_version">Доступно обновление %s</string>
+    <string name="update_sheet_later">Впадлу</string>
     <string name="update_sheet_default_body">Доступна новая версия приложения.</string>
-    <string name="update_sheet_unsupported_warning">Текущая версия устарела и может работать некорректно с сервером. Рекомендуется обновиться.</string>
+    <string name="update_sheet_unsupported_warning">Текущая версия устарела и может работать некорректно. Лучше обновиться.</string>
     <string name="settings_update_available">Доступна новая версия</string>
-    <string name="settings_update_available_version">Доступна новая версия (%s)</string>
+    <string name="settings_update_available_version">Версия %s</string>
     <string name="settings_footnote_feedback_default">Обратная связь (Telegram): @redact_app</string>
     <string name="settings_footnote_version">Версия %s</string>
 

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.rds.mews.core.config.LlmModelOption
 import com.rds.mews.core.config.RemoteConfig
 import com.rds.mews.core.config.RemoteConfigManager
+import com.rds.mews.core.config.RemoteNotifications
 import com.rds.mews.localcore.*
 import com.rds.mews.repositories.MewsRepository
 import kotlinx.coroutines.Job
@@ -79,6 +80,7 @@ class SettingsViewModel(private val repository: MewsRepository) : ViewModel() {
     val autoUpdateFrequencies: List<AutoUpdateFrequency> = repository.autoUpdateFrequencyList
     val cacheSizes: List<CacheSizeOption> = repository.cacheSizeList
     val remoteConfig: StateFlow<RemoteConfig> = RemoteConfigManager.config
+    val remoteNotifications: StateFlow<RemoteNotifications> = RemoteConfigManager.notifications
     val geminiModels: StateFlow<List<LlmModelOption>> = RemoteConfigManager.config
         .map { it.enabledModelOptions() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.geminiModelsList)

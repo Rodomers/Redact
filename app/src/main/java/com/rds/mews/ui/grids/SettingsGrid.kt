@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.core.net.toUri
+import com.rds.mews.core.config.RemoteUpdateConfig
 import com.rds.mews.core.config.isValidHttpUrl
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.MutableTransitionState
@@ -108,6 +109,7 @@ fun SettingsScreen(
     val geminiScreenOpened by viewModel.geminiScreenOpened.collectAsStateWithLifecycle()
 
     val remoteConfig by viewModel.remoteConfig.collectAsStateWithLifecycle()
+    val remoteNotifications by viewModel.remoteNotifications.collectAsStateWithLifecycle()
     val geminiModels by viewModel.geminiModels.collectAsStateWithLifecycle()
     val defaultGeminiModel by viewModel.defaultGeminiModel.collectAsStateWithLifecycle()
 
@@ -210,8 +212,8 @@ fun SettingsScreen(
         videoThumbCacheSize = videoThumbCacheSize,
         cacheSizes = viewModel.cacheSizes,
         remoteFeedback = remoteConfig.feedback,
-        updateConfig = remoteConfig.update,
-        isUpdateAvailable = com.rds.mews.core.config.RemoteConfigManager.isUpdateAvailable(remoteConfig),
+        updateConfig = remoteNotifications.update ?: RemoteUpdateConfig(),
+        isUpdateAvailable = com.rds.mews.core.config.RemoteConfigManager.isUpdateAvailable(remoteNotifications),
         hasCustomApiKeys = hasCustomApiKeys,
         currentThinkingLevel = currentThinkingLevel,
         supportedThinkingLevels = supportedThinkingLevels,
@@ -298,6 +300,7 @@ fun SettingsGrid(
     val titlesChapterId by remember { mutableIntStateOf(R.string.settings_chapter_titles) }
     val llmChapterId by remember { mutableIntStateOf(R.string.settings_chapter_llm) }
     val dataAndStorageChapterId by remember { mutableIntStateOf(R.string.settings_chapter_data_storage) }
+    val updateChapterId by remember { mutableIntStateOf(R.string.settings_chapter_update) }
 
     val autoUpdateBtnState = remember { MutableTransitionState(state.autoUpdateScreenOpened) }
     val autoUpdateBtnText = stringResource(R.string.setup)
@@ -374,6 +377,7 @@ fun SettingsGrid(
         functions.addGroupState(titlesChapterId, true)
         functions.addGroupState(llmChapterId, true)
         functions.addGroupState(dataAndStorageChapterId, true)
+        functions.addGroupState(updateChapterId, true)
     }
 
     LaunchedEffect(state.alarmMins) {
@@ -687,6 +691,7 @@ fun SettingsGrid(
     val titlesExpanded = groupStates.find { it.group == titlesChapterId }?.expanded ?: true
     val llmExpanded = groupStates.find { it.group == llmChapterId }?.expanded ?: true
     val dataAndStorageExpanded = groupStates.find { it.group == dataAndStorageChapterId }?.expanded ?: true
+    val updateExpanded = groupStates.find { it.group == updateChapterId }?.expanded ?: true
 
     val appearanceEntries: List<@Composable () -> Unit> = listOf(
         {
@@ -1094,6 +1099,56 @@ fun SettingsGrid(
         }
     )
 
+    val updateEntries: List<@Composable () -> Unit> = listOf(
+        {
+            val updateLabel = if (state.updateConfig.latestVersionName.isNotBlank()) {
+                stringResource(
+                    R.string.settings_update_available_version,
+                    state.updateConfig.latestVersionName
+                )
+            } else {
+                stringResource(R.string.settings_update_available)
+            }
+            val downloadLabel = stringResource(R.string.download)
+            val downloadBtnInputs = remember(downloadLabel, state.updateConfig.downloadUrl) {
+                TextButtonInputs(
+                    text = downloadLabel,
+                    action = {
+                        try {
+                            val uri = state.updateConfig.downloadUrl.toUri()
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, uri).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        } catch (e: Exception) {
+                            Log.w("SettingsGrid", "Failed to open update download URL", e)
+                            functions.openUpdateSheet()
+                        }
+                    }
+                )
+            }
+            SettingsItem(
+                text = updateLabel,
+                modifier = Modifier
+                    .clickable { functions.openUpdateSheet() }
+                    .padding(vertical = verticalArrangement)
+            ) {
+                CustomTextButton(
+                    inputs = downloadBtnInputs,
+                    modifier = Modifier
+                        .wrapContentSize()
+                        .widthIn(min = 150.dp, max = 250.dp),
+                    shape = Shapes.large,
+                    defaultBackgroundColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                        alpha = 0.98f
+                    ),
+                    textColor = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+        }
+    )
+
     val gridColumns = if (adaptiveInfo.isExpanded) GridCells.Fixed(2) else GridCells.Fixed(1)
     val targetSettingsBias = if (adaptiveInfo.leftHandedMode) -1f else 1f
     val settingsBias by animateFloatAsState(
@@ -1295,60 +1350,50 @@ fun SettingsGrid(
                         dataAndStorageEntries[index]()
                     }
                 }
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    ExpandableContainer(visible = dataAndStorageExpanded) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                    }
+                }
             } else {
                 item {
                     ExpandableContainer(visible = dataAndStorageExpanded) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             dataAndStorageEntries.forEach { entry -> entry() }
+                            Spacer(modifier = Modifier.height(16.dp))
                         }
                     }
                 }
             }
 
             if (state.isUpdateAvailable) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    val updateLabel = if (state.updateConfig.latestVersionName.isNotBlank()) {
-                        stringResource(
-                            R.string.settings_update_available_version,
-                            state.updateConfig.latestVersionName
-                        )
-                    } else {
-                        stringResource(R.string.settings_update_available)
+                customHeader(
+                    textId = updateChapterId,
+                    isExpanded = updateExpanded,
+                    onHeaderClick = { functions.changeGroupState(updateChapterId) }
+                )
+                if (adaptiveInfo.isExpanded) {
+                    items(
+                        count = updateEntries.size,
+                        key = { index -> "update_$index" }
+                    ) { index ->
+                        ExpandableContainer(visible = updateExpanded) {
+                            updateEntries[index]()
+                        }
                     }
-                    val downloadLabel = stringResource(R.string.download)
-                    val downloadBtnInputs = remember(downloadLabel, state.updateConfig.downloadUrl) {
-                        TextButtonInputs(
-                            text = downloadLabel,
-                            action = {
-                                try {
-                                    val uri = state.updateConfig.downloadUrl.toUri()
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, uri).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                    )
-                                } catch (e: Exception) {
-                                    Log.w("SettingsGrid", "Failed to open update download URL", e)
-                                    functions.openUpdateSheet()
-                                }
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        ExpandableContainer(visible = updateExpanded) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
+                    }
+                } else {
+                    item {
+                        ExpandableContainer(visible = updateExpanded) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                updateEntries.forEach { entry -> entry() }
+                                Spacer(modifier = Modifier.height(16.dp))
                             }
-                        )
-                    }
-                    SettingsItem(
-                        text = updateLabel,
-                        modifier = Modifier
-                            .clickable { functions.openUpdateSheet() }
-                            .padding(top = 12.dp, bottom = verticalArrangement)
-                    ) {
-                        CustomTextButton(
-                            inputs = downloadBtnInputs,
-                            modifier = Modifier
-                                .wrapContentSize()
-                                .widthIn(min = 150.dp, max = 250.dp),
-                            shape = Shapes.large,
-                            defaultBackgroundColor = MaterialTheme.colorScheme.secondaryContainer,
-                            textColor = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
+                        }
                     }
                 }
             }

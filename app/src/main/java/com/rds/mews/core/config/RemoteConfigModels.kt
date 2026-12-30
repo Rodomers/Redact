@@ -341,6 +341,7 @@ data class RemoteFeedback(
 @Immutable
 @Serializable
 data class RemoteUpdateConfig(
+    @SerialName("id") val id: String = "",
     @SerialName("enabled") val enabled: Boolean = false,
     @SerialName("latest_version_code") val latestVersionCode: Long = 0L,
     @SerialName("latest_version_name") val latestVersionName: String = "",
@@ -349,6 +350,7 @@ data class RemoteUpdateConfig(
     @SerialName("changelog_md") val changelogMd: String = ""
 ) {
     fun sanitized() = copy(
+        id = id.trim(),
         latestVersionCode = latestVersionCode.coerceAtLeast(0L),
         minSupportedVersionCode = minSupportedVersionCode.coerceAtLeast(0L),
         latestVersionName = latestVersionName.trim(),
@@ -366,6 +368,21 @@ data class RemoteUpdateConfig(
         return enabled &&
             minSupportedVersionCode > 0L &&
             currentVersionCode < minSupportedVersionCode
+    }
+}
+
+@Serializable
+data class RemoteNotifications(
+    @SerialName("update") val update: RemoteUpdateConfig? = null,
+    @SerialName("broadcasts") val broadcasts: List<RemoteBroadcast> = emptyList()
+) {
+    fun sanitized(): RemoteNotifications = copy(
+        update = update?.sanitized(),
+        broadcasts = broadcasts.filter { it.id.isNotBlank() && it.title.isNotBlank() }
+    )
+
+    companion object {
+        val EMPTY: RemoteNotifications = RemoteNotifications()
     }
 }
 

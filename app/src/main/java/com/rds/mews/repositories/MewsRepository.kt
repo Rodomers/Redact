@@ -171,6 +171,13 @@ object MewsRepository {
     private val TooltipOptions.isModelNotice: Boolean
         get() = this is TooltipOptions.ModelHighDemand || this is TooltipOptions.ModelQuotaExceeded
 
+    private val TooltipOptions.modelNoticeKeyNumber: Int?
+        get() = when (this) {
+            is TooltipOptions.ModelHighDemand -> keyNumber
+            is TooltipOptions.ModelQuotaExceeded -> keyNumber
+            else -> null
+        }
+
     const val CURRENT_THEME = "current_theme"
     const val IS_MONET = "is_monet"
     const val TITLES_NUM = "titles_num"
@@ -1150,7 +1157,12 @@ object MewsRepository {
             val existingIndex = when {
                 value.isNetworkStatus -> currentList.indexOfFirst { it.isNetworkStatus }
                 value.isServerError -> currentList.indexOfFirst { it.isServerError }
-                value.isModelNotice -> currentList.indexOfFirst { it == value }
+                value.isModelNotice -> currentList.indexOfFirst {
+                    it.isModelNotice && it.modelNoticeKeyNumber == value.modelNoticeKeyNumber
+                }
+                value == TooltipOptions.SummaryTooltip -> currentList.indexOfFirst {
+                    it == TooltipOptions.SummaryTooltip || it.isModelNotice
+                }
                 else -> -1
             }
 
@@ -1163,7 +1175,13 @@ object MewsRepository {
             }
 
             if (value.isModelNotice) {
-                currentList.removeAll { it == value }
+                currentList.removeAll {
+                    it.isModelNotice && it.modelNoticeKeyNumber == value.modelNoticeKeyNumber
+                }
+            }
+
+            if (value == TooltipOptions.SummaryTooltip) {
+                currentList.removeAll { it == TooltipOptions.SummaryTooltip || it.isModelNotice }
             }
 
             if (existingIndex >= 0) {
@@ -1172,6 +1190,16 @@ object MewsRepository {
                 currentList.add(value)
             }
             _tooltipQueue.value = currentList
+        }
+    }
+
+    fun clearSummarizationTooltips() {
+        synchronized(tooltipQueueLock) {
+            val currentList = _tooltipQueue.value
+            val filtered = currentList.filterNot { it == TooltipOptions.SummaryTooltip || it.isModelNotice }
+            if (filtered.size != currentList.size) {
+                _tooltipQueue.value = filtered
+            }
         }
     }
 

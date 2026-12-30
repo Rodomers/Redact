@@ -135,6 +135,8 @@ class TitlesUpdater() {
 
             MewsRepository.setUpdatingProgress(1f)
             MewsRepository.setUpdatingTitles(false)
+            MewsRepository.setShowSummaryTooltip(false)
+            MewsRepository.clearSummarizationTooltips()
 
             withContext(Dispatchers.IO) { delay(500L.milliseconds) }
 

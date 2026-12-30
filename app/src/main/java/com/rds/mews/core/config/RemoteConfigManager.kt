@@ -79,6 +79,9 @@ object RemoteConfigManager {
     private const val KEY_CONFIG_JSON = "config_json"
     private const val KEY_ETAG = "config_etag"
     private const val KEY_LAST_FETCH_MS = "last_fetch_ms"
+    private const val KEY_NOTIFICATIONS_JSON = "notifications_json"
+    private const val KEY_NOTIFICATIONS_ETAG = "notifications_etag"
+    private const val KEY_LAST_NOTIFICATIONS_FETCH_MS = "last_notifications_fetch_ms"
     private const val KEY_LAST_NOTIFIED_UPDATE_VERSION = "last_notified_update_version"
     private const val KEY_NOTIFIED_BROADCAST_IDS = "notified_broadcast_ids"
     private const val KEY_DISMISSED_BROADCAST_IDS = "dismissed_broadcast_ids"
@@ -110,6 +113,12 @@ object RemoteConfigManager {
     val current: RemoteConfig
         get() = _config.value
 
+    private val _notifications = MutableStateFlow(RemoteNotifications.EMPTY)
+    val notifications: StateFlow<RemoteNotifications> = _notifications.asStateFlow()
+
+    val currentNotifications: RemoteNotifications
+        get() = _notifications.value
+
     private val _activeSheet = MutableStateFlow<RemoteSheetRequest?>(null)
     val activeSheet: StateFlow<RemoteSheetRequest?> = _activeSheet.asStateFlow()
 
@@ -119,7 +128,8 @@ object RemoteConfigManager {
         appContext = ctx
         cachedVersionCode = resolveVersionCode(ctx)
 
-        val cachedJson = getPrefs(ctx).getString(KEY_CONFIG_JSON, null)
+        val prefs = getPrefs(ctx)
+        val cachedJson = prefs.getString(KEY_CONFIG_JSON, null)
         if (!cachedJson.isNullOrBlank()) {
             try {
                 val parsed = json.decodeFromString<RemoteConfig>(cachedJson).sanitized()
@@ -134,11 +144,21 @@ object RemoteConfigManager {
             TextCleaner.applyConfig(RemoteConfig.DEFAULT.cleaner)
         }
 
+        val cachedNotificationsJson = prefs.getString(KEY_NOTIFICATIONS_JSON, null)
+        if (!cachedNotificationsJson.isNullOrBlank()) {
+            try {
+                _notifications.value = json.decodeFromString<RemoteNotifications>(cachedNotificationsJson).sanitized()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse cached notifications, using empty: ${e.message}")
+                _notifications.value = RemoteNotifications.EMPTY
+            }
+        }
+
         evaluatePendingSheetIfIdle()
     }
 
-    fun isUpdateAvailable(cfg: RemoteConfig = current): Boolean {
-        return cfg.update.isUpdateAvailable(cachedVersionCode)
+    fun isUpdateAvailable(notifications: RemoteNotifications = currentNotifications): Boolean {
+        return notifications.update?.isUpdateAvailable(cachedVersionCode) == true
     }
 
     fun onAppForegrounded() {
@@ -153,8 +173,9 @@ object RemoteConfigManager {
         return fetchMutex.withLock {
             val prefs = getPrefs(ctx)
             val now = System.currentTimeMillis()
-            val lastFetch = prefs.getLong(KEY_LAST_FETCH_MS, 0L)
-            if (!force && (now - lastFetch) in 0L until MIN_FETCH_INTERVAL_MS) {
+            val shouldFetchConfig = force || (now - prefs.getLong(KEY_LAST_FETCH_MS, 0L)) !in 0L until MIN_FETCH_INTERVAL_MS
+            val shouldFetchNotifications = force || (now - prefs.getLong(KEY_LAST_NOTIFICATIONS_FETCH_MS, 0L)) !in 0L until MIN_FETCH_INTERVAL_MS
+            if (!shouldFetchConfig && !shouldFetchNotifications) {
                 return@withLock false
             }
 
@@ -162,67 +183,133 @@ object RemoteConfigManager {
             if (gatewayBase.isBlank()) return@withLock false
 
             withContext(Dispatchers.IO) {
-                val etag = prefs.getString(KEY_ETAG, null)?.trim()
-                val headers = buildMap {
-                    put("Accept", "application/json")
-                    if (!etag.isNullOrEmpty()) {
-                        put("If-None-Match", etag)
-                    }
-                }
-
-                try {
-                    SharedHttpClient.createInstance(readTimeoutSeconds = 20L).use { client ->
-                        val response = client.get("$gatewayBase/v1/config", headers = headers)
-                        when (response.status) {
-                            304 -> {
-                                prefs.edit { putLong(KEY_LAST_FETCH_MS, now) }
-                                handleNotificationsAndSheets(ctx, _config.value)
-                                true
-                            }
-                            200 -> {
-                                if (response.body.isBlank()) return@withContext false
-                                val parsed = json.decodeFromString<RemoteConfig>(response.body).sanitized()
-                                val newEtag = response.headers.entries
-                                    .firstOrNull { it.key.equals("ETag", ignoreCase = true) }
-                                    ?.value
-                                    ?.trim()
-
-                                val normalizedJson = json.encodeToString(RemoteConfig.serializer(), parsed)
-                                prefs.edit {
-                                    putString(KEY_CONFIG_JSON, normalizedJson)
-                                    putLong(KEY_LAST_FETCH_MS, now)
-                                    if (!newEtag.isNullOrEmpty()) {
-                                        putString(KEY_ETAG, newEtag)
-                                    } else {
-                                        remove(KEY_ETAG)
-                                    }
-                                }
-
-                                _config.value = parsed
-                                TextCleaner.applyConfig(parsed.cleaner)
-                                handleNotificationsAndSheets(ctx, parsed)
-                                true
-                            }
-                            else -> {
-                                Log.d(TAG, "Remote config endpoint returned HTTP ${response.status}; keeping cached/default config")
-                                false
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.d(TAG, "Remote config fetch skipped/failed (${e.javaClass.simpleName}): ${e.message}")
-                    false
+                SharedHttpClient.createInstance(readTimeoutSeconds = 20L).use { client ->
+                    val configOk = shouldFetchConfig && fetchConfigLocked(client, gatewayBase, prefs, now)
+                    val notificationsOk = shouldFetchNotifications && fetchNotificationsLocked(ctx, client, gatewayBase, prefs, now)
+                    configOk || notificationsOk
                 }
             }
         }
     }
 
-    private fun handleNotificationsAndSheets(ctx: Context, cfg: RemoteConfig) {
+    private suspend fun fetchConfigLocked(
+        client: SharedHttpClient.JdkClient,
+        gatewayBase: String,
+        prefs: SharedPreferences,
+        now: Long
+    ): Boolean {
+        val etag = prefs.getString(KEY_ETAG, null)?.trim()
+        val headers = buildMap {
+            put("Accept", "application/json")
+            if (!etag.isNullOrEmpty()) {
+                put("If-None-Match", etag)
+            }
+        }
+
+        return try {
+            val response = client.get("$gatewayBase/v1/config", headers = headers)
+            when (response.status) {
+                304 -> {
+                    prefs.edit { putLong(KEY_LAST_FETCH_MS, now) }
+                    true
+                }
+                200 -> {
+                    if (response.body.isBlank()) return false
+                    val parsed = json.decodeFromString<RemoteConfig>(response.body).sanitized()
+                    val newEtag = response.headers.entries
+                        .firstOrNull { it.key.equals("ETag", ignoreCase = true) }
+                        ?.value
+                        ?.trim()
+
+                    val normalizedJson = json.encodeToString(RemoteConfig.serializer(), parsed)
+                    prefs.edit {
+                        putString(KEY_CONFIG_JSON, normalizedJson)
+                        putLong(KEY_LAST_FETCH_MS, now)
+                        if (!newEtag.isNullOrEmpty()) {
+                            putString(KEY_ETAG, newEtag)
+                        } else {
+                            remove(KEY_ETAG)
+                        }
+                    }
+
+                    _config.value = parsed
+                    TextCleaner.applyConfig(parsed.cleaner)
+                    true
+                }
+                else -> {
+                    Log.d(TAG, "Remote config endpoint returned HTTP ${response.status}; keeping cached/default config")
+                    false
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "Remote config fetch skipped/failed (${e.javaClass.simpleName}): ${e.message}")
+            false
+        }
+    }
+
+    private suspend fun fetchNotificationsLocked(
+        ctx: Context,
+        client: SharedHttpClient.JdkClient,
+        gatewayBase: String,
+        prefs: SharedPreferences,
+        now: Long
+    ): Boolean {
+        val etag = prefs.getString(KEY_NOTIFICATIONS_ETAG, null)?.trim()
+        val headers = buildMap {
+            put("Accept", "application/json")
+            if (!etag.isNullOrEmpty()) {
+                put("If-None-Match", etag)
+            }
+        }
+
+        return try {
+            val response = client.get("$gatewayBase/v1/notifications", headers = headers)
+            when (response.status) {
+                304 -> {
+                    prefs.edit { putLong(KEY_LAST_NOTIFICATIONS_FETCH_MS, now) }
+                    handleNotificationsAndSheets(ctx, _notifications.value)
+                    true
+                }
+                200 -> {
+                    if (response.body.isBlank()) return false
+                    val parsed = json.decodeFromString<RemoteNotifications>(response.body).sanitized()
+                    val newEtag = response.headers.entries
+                        .firstOrNull { it.key.equals("ETag", ignoreCase = true) }
+                        ?.value
+                        ?.trim()
+
+                    val normalizedJson = json.encodeToString(RemoteNotifications.serializer(), parsed)
+                    prefs.edit {
+                        putString(KEY_NOTIFICATIONS_JSON, normalizedJson)
+                        putLong(KEY_LAST_NOTIFICATIONS_FETCH_MS, now)
+                        if (!newEtag.isNullOrEmpty()) {
+                            putString(KEY_NOTIFICATIONS_ETAG, newEtag)
+                        } else {
+                            remove(KEY_NOTIFICATIONS_ETAG)
+                        }
+                    }
+
+                    _notifications.value = parsed
+                    handleNotificationsAndSheets(ctx, parsed)
+                    true
+                }
+                else -> {
+                    Log.d(TAG, "Notifications endpoint returned HTTP ${response.status}; keeping cached notifications")
+                    false
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "Notifications fetch skipped/failed (${e.javaClass.simpleName}): ${e.message}")
+            false
+        }
+    }
+
+    private fun handleNotificationsAndSheets(ctx: Context, notifications: RemoteNotifications) {
         val prefs = getPrefs(ctx)
         val inForeground = AppLifecycleTracker.isInForeground
 
-        val update = cfg.update
-        if (update.isUpdateAvailable(cachedVersionCode)) {
+        val update = notifications.update
+        if (update != null && update.isUpdateAvailable(cachedVersionCode)) {
             val lastNotifiedVersion = prefs.getLong(KEY_LAST_NOTIFIED_UPDATE_VERSION, 0L)
             if (!inForeground && update.latestVersionCode > lastNotifiedVersion) {
                 val posted = ctx.sendAppUpdateNotification(
@@ -237,7 +324,7 @@ object RemoteConfigManager {
         val pendingBroadcastsToNotify = synchronized(prefsLock) {
             val dismissedIds = prefs.getStringSet(KEY_DISMISSED_BROADCAST_IDS, emptySet()).orEmpty()
             val notifiedIds = prefs.getStringSet(KEY_NOTIFIED_BROADCAST_IDS, emptySet()).orEmpty()
-            cfg.broadcasts.filter {
+            notifications.broadcasts.filter {
                 it.isActiveFor(cachedVersionCode) && it.id !in dismissedIds && it.id !in notifiedIds
             }
         }
@@ -271,12 +358,13 @@ object RemoteConfigManager {
     fun evaluatePendingSheetIfIdle() {
         if (_activeSheet.value != null) return
         val ctx = appContext ?: return
-        val cfg = _config.value
+        val notifications = _notifications.value
+        val update = notifications.update
 
-        if (!updateDismissedThisSession && cfg.update.isUpdateAvailable(cachedVersionCode)) {
+        if (!updateDismissedThisSession && update != null && update.isUpdateAvailable(cachedVersionCode)) {
             _activeSheet.value = RemoteSheetRequest.Update(
-                update = cfg.update,
-                isUnsupported = cfg.update.isVersionUnsupported(cachedVersionCode)
+                update = update,
+                isUnsupported = update.isVersionUnsupported(cachedVersionCode)
             )
             return
         }
@@ -284,7 +372,7 @@ object RemoteConfigManager {
         val dismissedIds = synchronized(prefsLock) {
             getPrefs(ctx).getStringSet(KEY_DISMISSED_BROADCAST_IDS, emptySet()).orEmpty().toSet()
         }
-        val pendingBroadcast = cfg.broadcasts.firstOrNull {
+        val pendingBroadcast = notifications.broadcasts.firstOrNull {
             it.isActiveFor(cachedVersionCode) && it.id !in dismissedIds
         }
         if (pendingBroadcast != null) {
@@ -293,7 +381,7 @@ object RemoteConfigManager {
     }
 
     fun openUpdateSheetExplicitly() {
-        val update = _config.value.update
+        val update = _notifications.value.update ?: return
         if (update.isUpdateAvailable(cachedVersionCode)) {
             _activeSheet.value = RemoteSheetRequest.Update(
                 update = update,
@@ -304,7 +392,7 @@ object RemoteConfigManager {
 
     fun openBroadcastExplicitly(broadcastId: String) {
         if (broadcastId.isBlank()) return
-        val broadcast = _config.value.broadcasts.firstOrNull { it.id == broadcastId }
+        val broadcast = _notifications.value.broadcasts.firstOrNull { it.id == broadcastId }
         if (broadcast != null) {
             _activeSheet.value = RemoteSheetRequest.Broadcast(broadcast)
         }
