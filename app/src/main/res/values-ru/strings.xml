@@ -19,6 +19,9 @@
     <string name="tooltip_server_unavailable">Всё хорошо, вот только сервер недоступен…</string>
     <string name="tooltip_server_feed_lag">Сервер делает вид, что «%s» не существует…</string>
     <string name="tooltip_model_high_demand">Модель %s временно недоступна из-за высокой нагрузки. Переключаюсь…</string>
+    <string name="tooltip_model_high_demand_key">На ключе #%1$d отключена модель %2$s: высокая нагрузка.</string>
+    <string name="tooltip_model_quota_exceeded">Квота модели %s исчерпана. Переключаюсь…</string>
+    <string name="tooltip_model_quota_exceeded_key">На ключе #%1$d отключена модель %2$s: исчерпана квота.</string>
 
     <string name="source_type_telegram">Telegram</string>
     <string name="source_type_rss">Сайты и RSS-ленты</string>
@@ -97,7 +100,7 @@
     <string name="settings_ignore_optimization">Работа в фоне</string>
     <string name="settings_gemini_model">Модель Gemini</string>
     <string name="settings_thinking_mode">Размышление</string>
-    <string name="settings_enable_proxy">Встроенный прокси</string>
+    <string name="settings_enable_proxy">Жизнь без VPN</string>
     <string name="settings_db_clear">Очистка ленты</string>
     <string name="settings_db_clear_btn">Очистить</string>
     <string name="settings_db_cleared">Лента очищена. Увы.</string>

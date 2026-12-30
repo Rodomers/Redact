@@ -1,6 +1,7 @@
 package com.rds.mews.core.parser
 
 import com.rds.mews.core.SharedHttpClient
+import com.rds.mews.core.TelegramRssClient
 import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.localcore.SourceType
 import com.rds.mews.localcore.defineSourceType
@@ -155,7 +156,11 @@ object SourceResolver {
                                     name
                                 }
                                 val xmlAvatarUrl = doc.selectFirst("channel > image > url, logo, icon")?.text()?.takeIf { it.isNotBlank() }
-                                val avatarUrl = xmlAvatarUrl ?: findAvatarUrl(websiteUrl, httpClient, sourceType)
+                                val avatarUrl = xmlAvatarUrl ?: if (TelegramRssClient.isTelegramDirectlyReachable()) {
+                                    findAvatarUrl(websiteUrl, httpClient, sourceType)
+                                } else {
+                                    null
+                                }
                                 return ResolvedSource(
                                     name = finalName,
                                     websiteUrl = websiteUrl,
@@ -166,6 +171,10 @@ object SourceResolver {
                             }
                         }
                     }
+                }
+
+                if (!TelegramRssClient.isTelegramDirectlyReachable()) {
+                    return null
                 }
 
                 val tgResponse = httpClient.get(websiteUrl)
@@ -188,6 +197,8 @@ object SourceResolver {
                         type = sourceType,
                         avatarUrl = avatarUrl
                     )
+                } else if (TelegramRssClient.isUnreachableError(tgResponse.error)) {
+                    TelegramRssClient.markUnreachable()
                 }
                 return null
             } else {
@@ -260,6 +271,9 @@ object SourceResolver {
         try {
             val response = httpClient.get(url)
             if (response.status !in 200..299 || response.body.isBlank()) {
+                if (type == SourceType.TELEGRAM && TelegramRssClient.isUnreachableError(response.error)) {
+                    TelegramRssClient.markUnreachable()
+                }
                 return@withContext null
             }
 

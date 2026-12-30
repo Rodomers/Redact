@@ -140,16 +140,47 @@ data class RemoteConfig(
     }
 
     fun fallbackModelIds(): List<String> {
-        val enabledNonPro = models
-            .filter { it.enabled && it.id.isNotBlank() && !it.isPro && !it.id.lowercase().contains("pro") }
+        val configuredModels = models.filter { it.id.isNotBlank() }
+        val enabledNonPro = configuredModels
+            .filter { it.enabled && !it.isPro && !it.id.lowercase().contains("pro") }
             .sortedBy { it.fallbackOrder }
-        return if (enabledNonPro.isNotEmpty()) {
+        return if (configuredModels.isNotEmpty()) {
             enabledNonPro.map { it.id }
         } else {
             GeminiModelOption.entries
-                .filter { !it.apiModelName.lowercase().contains("pro") }
+                .filter { it !in OFFLINE_PRO_MODELS && !it.apiModelName.lowercase().contains("pro") }
                 .map { it.apiModelName }
         }
+    }
+
+    fun nextFallbackModelId(
+        currentModelId: String,
+        unavailableModelIds: Set<String> = emptySet()
+    ): String? {
+        val orderedModels = models
+            .filter { it.id.isNotBlank() }
+            .ifEmpty { defaultModels() }
+            .sortedBy { it.fallbackOrder }
+
+        val isEligibleFallback: (RemoteModelConfig) -> Boolean = { model ->
+            model.enabled &&
+                !model.isPro &&
+                !model.id.lowercase().contains("pro") &&
+                model.id !in unavailableModelIds
+        }
+
+        val currentIndex = orderedModels.indexOfFirst { it.id == currentModelId }
+        if (currentIndex > 0) {
+            return ((currentIndex - 1) downTo 0)
+                .map { orderedModels[it] }
+                .firstOrNull(isEligibleFallback)
+                ?.id
+        }
+        if (currentIndex == 0) {
+            return null
+        }
+
+        return orderedModels.lastOrNull(isEligibleFallback)?.id
     }
 
     fun effectiveLlmParams(modelId: String): EffectiveLlmParams {
@@ -184,6 +215,14 @@ data class RemoteConfig(
     companion object {
         const val SUPPORTED_PROMPT_SCHEMA_VERSION = 1
 
+        private val OFFLINE_PRO_MODELS = setOf(
+            GeminiModelOption.PRO_3_PREVIEW,
+            GeminiModelOption.PRO_LATEST,
+            GeminiModelOption.ARGON_4_0,
+            GeminiModelOption.NEON,
+            GeminiModelOption.CARBON_4_0
+        )
+
         val DEFAULT: RemoteConfig = RemoteConfig().sanitized()
 
         fun defaultModels(): List<RemoteModelConfig> =
@@ -193,7 +232,7 @@ data class RemoteConfig(
                     displayName = option.displayedName,
                     enabled = true,
                     isDefault = option == GeminiModelOption.FLASH_LITE_LATEST,
-                    isPro = option.apiModelName.lowercase().contains("pro"),
+                    isPro = option in OFFLINE_PRO_MODELS || option.apiModelName.lowercase().contains("pro"),
                     fallbackOrder = index
                 )
             }

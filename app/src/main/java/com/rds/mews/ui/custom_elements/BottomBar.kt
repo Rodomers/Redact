@@ -115,8 +115,8 @@ sealed class TabScreen(@StringRes val titleResId: Int, val icon: ImageVector) {
 private data class TooltipMessage(
     @StringRes @PluralsRes val textRes: Int,
     val durationMs: Long = 3000L,
-    val additionalInt: Int? = null,
-    val additionalString: String? = null
+    val pluralCount: Int? = null,
+    val formatArgs: List<Any> = emptyList()
 )
 
 private fun resolveTooltipMessage(option: TooltipOptions): TooltipMessage? = when (option) {
@@ -128,32 +128,54 @@ private fun resolveTooltipMessage(option: TooltipOptions): TooltipMessage? = whe
     is TooltipOptions.MessageQuantity -> TooltipMessage(
         textRes = R.plurals.message_quantity_tooltip,
         durationMs = option.duration,
-        additionalInt = option.count
+        pluralCount = option.count,
+        formatArgs = listOf(option.count)
     )
     TooltipOptions.ServerUnavailable -> TooltipMessage(R.string.tooltip_server_unavailable, option.duration)
     is TooltipOptions.ServerFeedLag -> TooltipMessage(
         textRes = R.string.tooltip_server_feed_lag,
         durationMs = option.duration,
-        additionalString = option.sourceName
+        formatArgs = listOf(option.sourceName)
     )
-    is TooltipOptions.ModelHighDemand -> TooltipMessage(
-        textRes = R.string.tooltip_model_high_demand,
-        durationMs = option.duration,
-        additionalString = option.modelName
-    )
+    is TooltipOptions.ModelHighDemand -> if (option.keyNumber != null) {
+        TooltipMessage(
+            textRes = R.string.tooltip_model_high_demand_key,
+            durationMs = option.duration,
+            formatArgs = listOf(option.keyNumber, option.modelName)
+        )
+    } else {
+        TooltipMessage(
+            textRes = R.string.tooltip_model_high_demand,
+            durationMs = option.duration,
+            formatArgs = listOf(option.modelName)
+        )
+    }
+    is TooltipOptions.ModelQuotaExceeded -> if (option.keyNumber != null) {
+        TooltipMessage(
+            textRes = R.string.tooltip_model_quota_exceeded_key,
+            durationMs = option.duration,
+            formatArgs = listOf(option.keyNumber, option.modelName)
+        )
+    } else {
+        TooltipMessage(
+            textRes = R.string.tooltip_model_quota_exceeded,
+            durationMs = option.duration,
+            formatArgs = listOf(option.modelName)
+        )
+    }
     TooltipOptions.Default -> null
 }
 
 @Composable
 private fun formatTooltipMessage(message: TooltipMessage): String = when {
-    message.additionalInt != null -> pluralStringResource(
+    message.pluralCount != null -> pluralStringResource(
         id = message.textRes,
-        count = message.additionalInt,
-        message.additionalInt
+        count = message.pluralCount,
+        *message.formatArgs.toTypedArray()
     )
-    message.additionalString != null -> stringResource(
+    message.formatArgs.isNotEmpty() -> stringResource(
         id = message.textRes,
-        message.additionalString
+        *message.formatArgs.toTypedArray()
     )
     else -> stringResource(id = message.textRes)
 }

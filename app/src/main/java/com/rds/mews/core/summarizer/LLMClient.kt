@@ -2,6 +2,7 @@ package com.rds.mews.core.summarizer
 
 import android.util.Log
 import com.rds.mews.core.SharedHttpClient
+import com.rds.mews.core.config.RemoteConfig
 import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.core.gateway.GatewayAuthManager
 import com.rds.mews.localcore.GeminiModelOption
@@ -22,7 +23,6 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -54,20 +54,56 @@ class SmartRateLimiter(
     }
 }
 
-class LLMClient(
+open class LLMClient(
     val apiKey: String = "",
     val MODEL: String = MewsRepository.defaultModelOption.id,
     private val URL_TEMPLATE: String = "https://generativelanguage.googleapis.com/v1beta/models/%MODEL%:generateContent",
-    private val enableProxy: Boolean = false
+    private val enableProxy: Boolean = false,
+    private val remoteConfigProvider: () -> RemoteConfig = { RemoteConfigManager.current },
+    private val keysProvider: () -> List<String> = {
+        try {
+            MewsRepository.userApiKeys.value
+        } catch (_: Exception) {
+            emptyList()
+        }
+    },
+    private val onModelHighDemandTooltip: (String, Int?) -> Unit = { displayModel, keyNumber ->
+        try {
+            if (MewsRepository.isInitialized) {
+                MewsRepository.setTooltipState(
+                    TooltipOptions.ModelHighDemand(displayModel, keyNumber)
+                )
+            }
+        } catch (_: Exception) {
+        }
+    },
+    private val onModelQuotaExceededTooltip: (String, Int?) -> Unit = { displayModel, keyNumber ->
+        try {
+            if (MewsRepository.isInitialized) {
+                MewsRepository.setTooltipState(
+                    TooltipOptions.ModelQuotaExceeded(displayModel, keyNumber)
+                )
+            }
+        } catch (_: Exception) {
+        }
+    },
+    private val httpPostExecutor: (suspend (timeoutSec: Long, url: String, body: String, headers: Map<String, String>) -> SharedHttpClient.HttpResponse)? = null
 ) : Closeable {
-    var currentModelApiName = MODEL.ifBlank { MewsRepository.defaultModelOption.id }
+    private val initialModelApiName = MODEL.ifBlank { MewsRepository.defaultModelOption.id }
+    var currentModelApiName = initialModelApiName
     var currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
 
     private val rateLimiters = ConcurrentHashMap<String, SmartRateLimiter>()
     private val keyModels = ConcurrentHashMap<String, String>()
     private val exhaustedKeys = ConcurrentHashMap.newKeySet<String>()
-    private val unavailableModels = ConcurrentHashMap.newKeySet<String>()
-    private val highDemandFailuresByModel = ConcurrentHashMap<String, AtomicInteger>()
+    private val unavailableModelsByKey = ConcurrentHashMap<String, MutableSet<String>>()
+    private val consecutiveFailuresByKeyModel = ConcurrentHashMap<Pair<String, String>, Int>()
+    private val failureReasonsByKeyModel = ConcurrentHashMap<Pair<String, String>, MutableList<SummarizationErrorType>>()
+    private val tripReasonsByKeyModel = ConcurrentHashMap<Pair<String, String>, SummarizationErrorType>()
+    private val notifiedModelSwitchKeyModels = ConcurrentHashMap.newKeySet<Pair<String, String>>()
+    @Volatile
+    private var lastExhaustionException: GeminiException? = null
+    private val modelStateLock = Any()
     private val thinkingUnsupportedModels = ConcurrentHashMap.newKeySet<String>()
     private val rejectedThinkingConfigsByModel = ConcurrentHashMap<String, MutableSet<ThinkingConfig>>()
 
@@ -75,80 +111,241 @@ class LLMClient(
     private val jsonParser = SharedHttpClient.jsonParser
     private val TAG = "LLMClient"
 
+    private fun logD(msg: String) {
+        try { Log.d(TAG, msg) } catch (_: Throwable) {}
+    }
+
+    private fun logI(msg: String) {
+        try { Log.i(TAG, msg) } catch (_: Throwable) {}
+    }
+
+    private fun logW(msg: String) {
+        try { Log.w(TAG, msg) } catch (_: Throwable) {}
+    }
+
     private fun getHttpClient(readTimeoutSec: Long): SharedHttpClient.JdkClient {
         return httpClientsByTimeout.computeIfAbsent(readTimeoutSec) { timeout ->
             SharedHttpClient.createInstance(readTimeoutSeconds = timeout)
         }
     }
 
-    fun getAvailableKeys(): List<String> {
-        val repoKeys = try {
-            MewsRepository.userApiKeys.value
-        } catch (_: Exception) {
-            emptyList()
-        }
+    private fun getConfiguredKeys(): List<String> {
+        val repoKeys = keysProvider()
         val baseKeys = repoKeys.ifEmpty {
             listOf(apiKey.ifBlank { MewsRepository.DEFAULT_GEMINI_API_KEY })
         }
-        return baseKeys.filter { it.isNotBlank() && !exhaustedKeys.contains(it) }
+        return baseKeys.filter { it.isNotBlank() }
     }
 
-    fun markKeyExhausted(targetKey: String) {
-        exhaustedKeys.add(targetKey)
+    private fun resolveKeyNumber(effectiveKey: String): Int? {
+        if (isServerPoolKey(effectiveKey)) return null
+        val configuredKeys = getConfiguredKeys()
+        if (configuredKeys.size <= 1) return null
+        val index = configuredKeys.indexOf(effectiveKey)
+        return if (index >= 0) index + 1 else null
+    }
+
+    open fun getAvailableKeys(): List<String> {
+        return getConfiguredKeys().filter { !exhaustedKeys.contains(it) }
+    }
+
+    open fun getLastExhaustionException(): GeminiException? = lastExhaustionException
+
+    open fun markKeyExhausted(targetKey: String, cause: GeminiException? = null) {
+        val effectiveKey = targetKey.ifBlank { apiKey }
+        val oldModel: String
+        val shouldNotifyHighDemand: Boolean
+        synchronized(modelStateLock) {
+            oldModel = getModelForKey(effectiveKey)
+            exhaustedKeys.add(effectiveKey)
+            if (cause != null) {
+                lastExhaustionException = cause
+            }
+            val remainingKeys = getAvailableKeys()
+            val dominantReason = dominantFailureReason(
+                failureReasonsByKeyModel[effectiveKey to oldModel].orEmpty(),
+                cause?.errorType
+            )
+            shouldNotifyHighDemand = dominantReason == SummarizationErrorType.HIGH_DEMAND &&
+                remainingKeys.isNotEmpty() &&
+                notifiedModelSwitchKeyModels.add(effectiveKey to oldModel)
+        }
+        if (shouldNotifyHighDemand) {
+            onModelHighDemandTooltip(
+                resolveModelDisplayName(oldModel, remoteConfigProvider()),
+                resolveKeyNumber(effectiveKey)
+            )
+        }
     }
 
     private fun isServerPoolKey(targetKey: String): Boolean {
         return targetKey.isBlank() || targetKey == MewsRepository.DEFAULT_GEMINI_API_KEY
     }
 
-    fun getModelForKey(targetKey: String): String {
+    open fun getModelForKey(targetKey: String): String {
         val effectiveKey = targetKey.ifBlank { apiKey }
-        if (isServerPoolKey(effectiveKey)) {
-            return RemoteConfigManager.current.defaultModelOption().id
+        return keyModels.getOrPut(effectiveKey) {
+            if (isServerPoolKey(effectiveKey)) {
+                remoteConfigProvider().defaultModelOption().id
+            } else {
+                initialModelApiName
+            }
         }
-        return keyModels.getOrPut(effectiveKey) { currentModelApiName }
     }
 
-    fun switchToFallbackModel(targetKey: String = apiKey): Boolean {
+    open fun isModelUnavailableForKey(targetKey: String, modelId: String): Boolean {
         val effectiveKey = targetKey.ifBlank { apiKey }
-        if (isServerPoolKey(effectiveKey)) {
-            return false
+        synchronized(modelStateLock) {
+            return unavailableModelsByKey[effectiveKey]?.contains(modelId) == true
         }
-
-        val models = RemoteConfigManager.current.fallbackModelIds()
-        val activeModel = getModelForKey(effectiveKey)
-        val currentIndex = models.indexOfFirst { it == activeModel }
-
-        val nextModel = when {
-            currentIndex > 0 -> {
-                ((currentIndex - 1) downTo 0)
-                    .map { models[it] }
-                    .firstOrNull { it !in unavailableModels }
-            }
-            currentIndex == -1 && models.isNotEmpty() -> {
-                models.firstOrNull { it !in unavailableModels }
-            }
-            else -> null
-        }
-
-        if (nextModel != null) {
-            Log.i(TAG, "Switching model from $activeModel to $nextModel")
-            keyModels[effectiveKey] = nextModel
-            if (effectiveKey == apiKey) {
-                currentModelApiName = nextModel
-                currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
-            }
-            return true
-        }
-        return false
     }
 
-    suspend fun sendPrompt(
+    private fun dominantFailureReason(
+        reasons: List<SummarizationErrorType>,
+        fallback: SummarizationErrorType?
+    ): SummarizationErrorType? {
+        if (reasons.isEmpty()) return fallback
+        val counts = mutableMapOf<SummarizationErrorType, Int>()
+        var bestReason: SummarizationErrorType? = null
+        var bestCount = 0
+        for (entry in reasons) {
+            val newCount = (counts[entry] ?: 0) + 1
+            counts[entry] = newCount
+            if (newCount >= bestCount) {
+                bestCount = newCount
+                bestReason = entry
+            }
+        }
+        return bestReason ?: fallback
+    }
+
+    private fun recordFailureReason(targetKey: String, modelId: String, reason: SummarizationErrorType) {
+        synchronized(modelStateLock) {
+            failureReasonsByKeyModel.getOrPut(targetKey to modelId) { mutableListOf() }.add(reason)
+        }
+    }
+
+    private fun recordKeyModelSuccess(targetKey: String, modelId: String) {
+        synchronized(modelStateLock) {
+            val keyModel = targetKey to modelId
+            consecutiveFailuresByKeyModel.remove(keyModel)
+            failureReasonsByKeyModel.remove(keyModel)
+        }
+    }
+
+    private fun recordKeyModelFailure(
+        targetKey: String,
+        modelId: String,
+        threshold: Int,
+        reason: SummarizationErrorType,
+        immediateBan: Boolean = false
+    ): Pair<Int, Boolean> {
+        synchronized(modelStateLock) {
+            val safeThreshold = threshold.coerceAtLeast(1)
+            val keyModel = targetKey to modelId
+            val keyUnavailable = unavailableModelsByKey.getOrPut(targetKey) { mutableSetOf() }
+            if (immediateBan) {
+                failureReasonsByKeyModel.getOrPut(keyModel) { mutableListOf() }.add(reason)
+                consecutiveFailuresByKeyModel[keyModel] = safeThreshold
+                tripReasonsByKeyModel[keyModel] = reason
+                keyUnavailable.add(modelId)
+                return safeThreshold to true
+            }
+            if (modelId in keyUnavailable) {
+                val existingCount = consecutiveFailuresByKeyModel[keyModel] ?: safeThreshold
+                return existingCount to true
+            }
+            failureReasonsByKeyModel.getOrPut(keyModel) { mutableListOf() }.add(reason)
+            val count = (consecutiveFailuresByKeyModel[keyModel] ?: 0) + 1
+            consecutiveFailuresByKeyModel[keyModel] = count
+            if (count >= safeThreshold) {
+                tripReasonsByKeyModel[keyModel] = reason
+                keyUnavailable.add(modelId)
+                return count to true
+            }
+            return count to false
+        }
+    }
+
+    open fun switchToFallbackModel(
+        targetKey: String = apiKey,
+        reason: SummarizationErrorType? = null,
+        expectedModel: String? = null
+    ): Boolean {
+        val effectiveKey = targetKey.ifBlank { apiKey }
+
+        val activeModel: String
+        val nextModel: String?
+        val tooltipReason: SummarizationErrorType?
+
+        val remoteCfg = remoteConfigProvider()
+        synchronized(modelStateLock) {
+            activeModel = getModelForKey(effectiveKey)
+            if (expectedModel != null && activeModel != expectedModel) {
+                logD(
+                    "Skipping stale fallback for key on $activeModel (already moved from $expectedModel, reason=$reason)"
+                )
+                return true
+            }
+            val keyModel = effectiveKey to activeModel
+            val keyUnavailable = unavailableModelsByKey.getOrPut(effectiveKey) { mutableSetOf() }
+            keyUnavailable.add(activeModel)
+            if (reason != null) {
+                tripReasonsByKeyModel.putIfAbsent(keyModel, reason)
+            }
+            nextModel = remoteCfg.nextFallbackModelId(
+                currentModelId = activeModel,
+                unavailableModelIds = keyUnavailable.toSet()
+            )
+
+            if (nextModel != null) {
+                val nextCfg = remoteCfg.models.firstOrNull { it.id == nextModel }
+                val dominantReason = dominantFailureReason(
+                    failureReasonsByKeyModel[keyModel].orEmpty(),
+                    reason
+                )
+                logI(
+                    "Switching model from $activeModel to $nextModel for key #${resolveKeyNumber(effectiveKey) ?: 1} (reason=$reason, dominantReason=$dominantReason, configV=${remoteCfg.configVersion}, nextIsPro=${nextCfg?.isPro}, nextOrder=${nextCfg?.fallbackOrder})"
+                )
+                keyModels[effectiveKey] = nextModel
+                if (effectiveKey == apiKey) {
+                    currentModelApiName = nextModel
+                    currentUrl = URL_TEMPLATE.replace("%MODEL%", currentModelApiName)
+                }
+                tooltipReason = if (
+                    (dominantReason == SummarizationErrorType.HIGH_DEMAND ||
+                        dominantReason == SummarizationErrorType.QUOTA_EXCEEDED) &&
+                    notifiedModelSwitchKeyModels.add(keyModel)
+                ) {
+                    dominantReason
+                } else {
+                    null
+                }
+            } else {
+                tooltipReason = null
+            }
+        }
+
+        val displayModel = if (tooltipReason != null) {
+            resolveModelDisplayName(activeModel, remoteConfigProvider())
+        } else {
+            "mew mew mew"
+        }
+        val keyNumber = if (tooltipReason != null) resolveKeyNumber(effectiveKey) else null
+        when (tooltipReason) {
+            SummarizationErrorType.HIGH_DEMAND -> onModelHighDemandTooltip(displayModel, keyNumber)
+            SummarizationErrorType.QUOTA_EXCEEDED -> onModelQuotaExceededTooltip(displayModel, keyNumber)
+            else -> {}
+        }
+        return nextModel != null
+    }
+
+    open suspend fun sendPrompt(
         prompt: String,
         customConfig: GenerationConfig? = null,
         targetApiKey: String = apiKey
     ): String {
-        val remoteCfg = RemoteConfigManager.current
+        val remoteCfg = remoteConfigProvider()
         val effectiveKey = targetApiKey.ifBlank { apiKey }
         val isServerPool = isServerPoolKey(effectiveKey)
         if (isServerPool && !remoteCfg.flags.serverPoolEnabled) {
@@ -173,7 +370,7 @@ class LLMClient(
             penaltyMs = llmParams.rateLimitPenaltyMs
         }
 
-        val httpClient = getHttpClient(llmParams.readTimeoutSec)
+        val httpClient = if (httpPostExecutor == null) getHttpClient(llmParams.readTimeoutSec) else null
 
         val targetUrl = if (useGateway) {
             val gatewayBase = GatewayAuthManager.normalizeGatewayBaseUrl(MewsRepository.GATEWAY_ADDRESS)
@@ -193,30 +390,51 @@ class LLMClient(
             }
         }
 
-        val activeThinkingLevel = if (isServerPool) {
+        val activeThinkingLevel = if (isServerPool || !MewsRepository.isInitialized) {
             llmParams.thinkingLevel
         } else {
             try {
-                MewsRepository.getThinkingLevelForModel(activeModel)
+                MewsRepository.getThinkingLevelForModel(activeModel) ?: llmParams.thinkingLevel
             } catch (_: Exception) {
                 llmParams.thinkingLevel
             }
         }
 
-        val initialThinkingConfig = if (customConfig != null || activeModel in thinkingUnsupportedModels) {
+        val modelFailureThreshold = maxRetries.coerceAtLeast(1)
+
+        val requestedThinkingConfig = if (customConfig != null || activeModel in thinkingUnsupportedModels) {
             null
         } else {
-            val requested = resolveThinkingConfig(activeThinkingLevel)
+            resolveThinkingConfig(activeThinkingLevel)
+        }
+
+        val initialThinkingConfig = if (requestedThinkingConfig != null) {
             val rejectedForModel = rejectedThinkingConfigsByModel[activeModel].orEmpty()
-            if (requested != null && requested in rejectedForModel) {
-                nextFallbackThinkingConfig(
-                    failed = requested,
+            if (requestedThinkingConfig in rejectedForModel) {
+                val fallback = nextFallbackThinkingConfig(
+                    requested = requestedThinkingConfig,
                     supportedLevels = llmParams.supportedThinkingLevels,
-                    tried = rejectedForModel + requested
+                    tried = rejectedForModel + requestedThinkingConfig
                 )
+                if (fallback == null) {
+                    recordKeyModelFailure(
+                        targetKey = effectiveKey,
+                        modelId = activeModel,
+                        threshold = modelFailureThreshold,
+                        reason = SummarizationErrorType.UNKNOWN_ERROR,
+                        immediateBan = true
+                    )
+                    throw GeminiException(
+                        SummarizationErrorType.UNKNOWN_ERROR,
+                        "All allowed thinking levels rejected for $activeModel"
+                    )
+                }
+                fallback
             } else {
-                requested
+                requestedThinkingConfig
             }
+        } else {
+            null
         }
 
         var currentConfig = customConfig ?: GenerationConfig(
@@ -243,8 +461,7 @@ class LLMClient(
 
         var requestBodyString = encodeRequestBody(currentConfig)
         val triedThinkingConfigs = mutableSetOf(currentConfig.thinkingConfig)
-        Log.d(
-            TAG,
+        logD(
             "Sending prompt to model=$activeModel requestedThinking=$activeThinkingLevel effectiveThinkingConfig=${currentConfig.thinkingConfig}"
         )
 
@@ -252,16 +469,22 @@ class LLMClient(
         var lastException: Exception? = null
 
         while (attempt <= maxRetries) {
-            if (activeModel in unavailableModels) {
+            if (isModelUnavailableForKey(effectiveKey, activeModel)) {
+                val tripReason = tripReasonsByKeyModel[effectiveKey to activeModel] ?: SummarizationErrorType.HIGH_DEMAND
                 throw GeminiException(
-                    SummarizationErrorType.HIGH_DEMAND,
-                    "Model $activeModel is temporarily unavailable due to high demand"
+                    tripReason,
+                    "Model $activeModel is unavailable for this key in this update cycle"
                 )
             }
             try {
                 limiter.waitIfNeeded()
 
-                val response = httpClient.post(
+                val response = httpPostExecutor?.invoke(
+                    llmParams.readTimeoutSec,
+                    targetUrl,
+                    requestBodyString,
+                    requestHeaders
+                ) ?: httpClient!!.post(
                     url = targetUrl,
                     body = requestBodyString,
                     headers = requestHeaders
@@ -276,13 +499,27 @@ class LLMClient(
                             val networkError = response.error
                             if (networkError is CancellationException) throw networkError
                             lastException = networkError
-                            if (attempt >= maxRetries) {
-                                if (networkError is java.net.SocketTimeoutException) {
+                            if (networkError is java.net.SocketTimeoutException) {
+                                val (failures, tripped) = recordKeyModelFailure(
+                                    targetKey = effectiveKey,
+                                    modelId = activeModel,
+                                    threshold = modelFailureThreshold,
+                                    reason = SummarizationErrorType.NETWORK_TIMEOUT
+                                )
+                                logW(
+                                    "SocketTimeoutException from $activeModel (attempt $attempt/$maxRetries, modelFailures $failures/$modelFailureThreshold, tripped=$tripped)"
+                                )
+                                if (tripped || attempt >= maxRetries) {
                                     throw GeminiException(
                                         SummarizationErrorType.NETWORK_TIMEOUT,
                                         "Network timeout during Gemini call: ${networkError.message}"
                                     )
                                 }
+                                attempt++
+                                delay(1000L.milliseconds)
+                                continue
+                            }
+                            if (attempt >= maxRetries) {
                                 throw GeminiException(
                                     SummarizationErrorType.NO_NETWORK,
                                     networkError?.message ?: "Network error during Gemini call"
@@ -293,8 +530,13 @@ class LLMClient(
                             continue
                         }
                         429 -> {
-                            Log.w(TAG, "HTTP 429 from $activeModel (attempt $attempt/$maxRetries): ${responseString.take(500)}")
-                            handle429Error(responseString, attempt, maxRetries, llmParams.rateLimitPenaltyMs, limiter)
+                            logW("HTTP 429 from $activeModel (attempt $attempt/$maxRetries): ${responseString.take(500)}")
+                            try {
+                                handle429Error(responseString, attempt, maxRetries, llmParams.rateLimitPenaltyMs, limiter)
+                            } catch (e: GeminiException) {
+                                recordFailureReason(effectiveKey, activeModel, e.errorType)
+                                throw e
+                            }
                             attempt++
                             continue
                         }
@@ -302,7 +544,8 @@ class LLMClient(
                             if (isServerPool) {
                                 throw GeminiException(
                                     SummarizationErrorType.UNKNOWN_ERROR,
-                                    "Gateway/Pool HTTP $responseStatus: ${responseString.take(200)}"
+                                    "Gateway/Pool HTTP $responseStatus: ${responseString.take(200)}",
+                                    abortWave = true
                                 )
                             } else {
                                 throw GeminiException(
@@ -312,77 +555,135 @@ class LLMClient(
                             }
                         }
                         400 -> {
-                            Log.w(TAG, "HTTP 400 from $activeModel (thinkingConfig=${currentConfig.thinkingConfig}): ${responseString.take(500)}")
+                            logW("HTTP 400 from $activeModel (thinkingConfig=${currentConfig.thinkingConfig}): ${responseString.take(500)}")
                             val failedThinking = currentConfig.thinkingConfig
                             if (customConfig == null &&
                                 failedThinking != null &&
                                 isThinkingConfigError(responseString)
                             ) {
-                                val fallbackThinking = if (isThinkingConfigUnsupportedError(responseString)) {
+                                if (
+                                    isThinkingFieldUnsupportedError(responseString) ||
+                                    (failedThinking.thinkingBudget == null &&
+                                        isThinkingConfigUnsupportedError(responseString))
+                                ) {
                                     thinkingUnsupportedModels.add(activeModel)
-                                    null
+                                    if (triedThinkingConfigs.add(null)) {
+                                        logW(
+                                            "ThinkingConfig $failedThinking unsupported by $activeModel; retrying without thinkingConfig"
+                                        )
+                                        currentConfig = currentConfig.copy(thinkingConfig = null)
+                                        requestBodyString = encodeRequestBody(currentConfig)
+                                        continue
+                                    }
                                 } else {
                                     val rejectedForModel = rejectedThinkingConfigsByModel
                                         .computeIfAbsent(activeModel) { ConcurrentHashMap.newKeySet() }
                                     rejectedForModel.add(failedThinking)
-                                    nextFallbackThinkingConfig(
-                                        failed = failedThinking,
+                                    val fallbackThinking = nextFallbackThinkingConfig(
+                                        requested = requestedThinkingConfig ?: failedThinking,
                                         supportedLevels = llmParams.supportedThinkingLevels,
                                         tried = triedThinkingConfigs + rejectedForModel
                                     )
-                                }
-                                if (triedThinkingConfigs.add(fallbackThinking)) {
-                                    Log.w(
-                                        TAG,
-                                        "ThinkingConfig $failedThinking rejected by $activeModel; retrying with fallback=$fallbackThinking"
+                                    if (fallbackThinking != null && triedThinkingConfigs.add(fallbackThinking)) {
+                                        logW(
+                                            "ThinkingConfig $failedThinking rejected by $activeModel; retrying with fallback=$fallbackThinking"
+                                        )
+                                        currentConfig = currentConfig.copy(thinkingConfig = fallbackThinking)
+                                        requestBodyString = encodeRequestBody(currentConfig)
+                                        continue
+                                    }
+                                    logW(
+                                        "All allowed thinking fallbacks exhausted for $activeModel (requested=$activeThinkingLevel); switching key #${resolveKeyNumber(effectiveKey) ?: 1} to fallback model"
                                     )
-                                    currentConfig = currentConfig.copy(thinkingConfig = fallbackThinking)
-                                    requestBodyString = encodeRequestBody(currentConfig)
-                                    continue
+                                    recordKeyModelFailure(
+                                        targetKey = effectiveKey,
+                                        modelId = activeModel,
+                                        threshold = modelFailureThreshold,
+                                        reason = SummarizationErrorType.UNKNOWN_ERROR,
+                                        immediateBan = true
+                                    )
+                                    throw GeminiException(
+                                        SummarizationErrorType.UNKNOWN_ERROR,
+                                        "HTTP 400: Thinking level unsupported on $activeModel: ${responseString.take(200)}"
+                                    )
                                 }
                             }
                             throw GeminiException(
                                 SummarizationErrorType.UNKNOWN_ERROR,
-                                "HTTP 400: ${responseString.take(200).ifBlank { "Content too large or malformed request" }}"
+                                "HTTP 400: ${responseString.take(200).ifBlank { "Content too large or malformed request" }}",
+                                abortWave = isGeoBlockedError(responseString)
                             )
                         }
+                        404 -> {
+                            logW("HTTP 404 from $activeModel (model unavailable): ${responseString.take(500)}")
+                            recordKeyModelFailure(
+                                targetKey = effectiveKey,
+                                modelId = activeModel,
+                                threshold = modelFailureThreshold,
+                                reason = SummarizationErrorType.UNKNOWN_ERROR,
+                                immediateBan = true
+                            )
+                            throw GeminiException(
+                                SummarizationErrorType.UNKNOWN_ERROR,
+                                "HTTP 404: ${responseString.take(200).ifBlank { "Model not found" }}"
+                            )
+                        }
+                        504 -> {
+                            val (failures, tripped) = recordKeyModelFailure(
+                                targetKey = effectiveKey,
+                                modelId = activeModel,
+                                threshold = modelFailureThreshold,
+                                reason = SummarizationErrorType.NETWORK_TIMEOUT
+                            )
+                            logW(
+                                "HTTP 504 from $activeModel (attempt $attempt/$maxRetries, modelFailures $failures/$modelFailureThreshold, tripped=$tripped): ${responseString.take(500)}"
+                            )
+                            if (tripped || attempt >= maxRetries) {
+                                throw GeminiException(
+                                    SummarizationErrorType.NETWORK_TIMEOUT,
+                                    "HTTP 504: ${responseString.take(200).ifBlank { "Gateway timeout" }}"
+                                )
+                            }
+                            attempt++
+                            delay(1000L.milliseconds)
+                            continue
+                        }
                         else -> {
-                            Log.w(
-                                TAG,
+                            logW(
                                 "HTTP $responseStatus from $activeModel (attempt $attempt/$maxRetries, thinkingConfig=${currentConfig.thinkingConfig}): ${responseString.take(500)}"
                             )
                             val isHighDemand = isHighDemandError(responseStatus, responseString)
-                            if (isHighDemand) {
-                                val highDemandThreshold = maxRetries.coerceAtLeast(1)
-                                val failures = highDemandFailuresByModel
-                                    .computeIfAbsent(activeModel) { AtomicInteger(0) }
-                                    .incrementAndGet()
-                                Log.w(
-                                    TAG,
-                                    "High demand error $failures/$highDemandThreshold for model=$activeModel"
+                            if (responseStatus == 502 || responseStatus == 503) {
+                                val failureReason = when {
+                                    isHighDemand -> SummarizationErrorType.HIGH_DEMAND
+                                    responseStatus == 502 -> SummarizationErrorType.NETWORK_TIMEOUT
+                                    else -> SummarizationErrorType.UNKNOWN_ERROR
+                                }
+                                val (failures, tripped) = recordKeyModelFailure(
+                                    targetKey = effectiveKey,
+                                    modelId = activeModel,
+                                    threshold = modelFailureThreshold,
+                                    reason = failureReason
                                 )
-                                if (failures >= highDemandThreshold || activeModel in unavailableModels) {
-                                    if (unavailableModels.add(activeModel)) {
-                                        val displayModel = resolveModelDisplayName(activeModel)
-                                        try {
-                                            if (MewsRepository.isInitialized) {
-                                                MewsRepository.setTooltipState(
-                                                    TooltipOptions.ModelHighDemand(displayModel)
-                                                )
-                                            }
-                                        } catch (_: Exception) {
-                                        }
-                                    }
+                                logW(
+                                    "HTTP $responseStatus error $failures/$modelFailureThreshold for model=$activeModel (highDemand=$isHighDemand, tripped=$tripped)"
+                                )
+                                if (tripped) {
                                     throw GeminiException(
-                                        SummarizationErrorType.HIGH_DEMAND,
-                                        "HTTP 503 high demand ($failures failures): ${responseString.take(200)}"
+                                        failureReason,
+                                        "HTTP $responseStatus ($failures/$modelFailureThreshold failures): ${responseString.take(200)}"
                                     )
                                 }
                             }
                             val isTransient = responseStatus == 408 || responseStatus in 500..599
                             if (!isTransient || attempt >= maxRetries) {
+                                val errorType = when {
+                                    isHighDemand -> SummarizationErrorType.HIGH_DEMAND
+                                    responseStatus == 502 -> SummarizationErrorType.NETWORK_TIMEOUT
+                                    else -> SummarizationErrorType.UNKNOWN_ERROR
+                                }
                                 throw GeminiException(
-                                    if (isHighDemand) SummarizationErrorType.HIGH_DEMAND else SummarizationErrorType.UNKNOWN_ERROR,
+                                    errorType,
                                     "HTTP $responseStatus: ${responseString.take(200)}"
                                 )
                             }
@@ -402,12 +703,12 @@ class LLMClient(
                 if (geminiResponse.error != null) {
                     val msg = geminiResponse.error.message ?: ""
 
-                    if (msg.contains("Requests per day", true) || msg.contains("RequestsPerDay", true) || msg.contains("FreeTier", true)) {
+                    if (isDailyQuotaError(msg) || isDailyQuotaError(responseString)) {
                         throw GeminiException(SummarizationErrorType.QUOTA_EXCEEDED, msg)
                     }
 
                     if (geminiResponse.error.code == 429 || msg.contains("quota", true)) {
-                        handle429Error(msg, attempt, maxRetries, llmParams.rateLimitPenaltyMs, limiter)
+                        handle429Error(responseString.ifBlank { msg }, attempt, maxRetries, llmParams.rateLimitPenaltyMs, limiter)
                         attempt++
                         continue
                     }
@@ -416,8 +717,8 @@ class LLMClient(
                         throw GeminiException(SummarizationErrorType.API_KEY_INVALID, msg)
                     }
 
+                    if (attempt >= maxRetries) throw GeminiException(SummarizationErrorType.UNKNOWN_ERROR, msg)
                     attempt++
-                    if (attempt > maxRetries) throw GeminiException(SummarizationErrorType.UNKNOWN_ERROR, msg)
                     delay(5000L.milliseconds)
                     continue
                 }
@@ -436,13 +737,16 @@ class LLMClient(
                 if (resultText.isNullOrBlank()) {
                     throw GeminiException(SummarizationErrorType.EMPTY_ANSWER, "LLM returned empty or null answer")
                 }
-                highDemandFailuresByModel[activeModel]?.set(0)
+                recordKeyModelSuccess(effectiveKey, activeModel)
                 return resultText
 
             } catch (e: GeminiException) {
                 throw e
-            } catch (_: TimeoutCancellationException) {
-                throw GeminiException(SummarizationErrorType.NETWORK_TIMEOUT, "Network timeout during Gemini call")
+            } catch (e: TimeoutCancellationException) {
+                throw GeminiException(
+                    SummarizationErrorType.NETWORK_TIMEOUT,
+                    "Network timeout during Gemini call: ${e.message}"
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -464,34 +768,37 @@ class LLMClient(
         basePenaltyMs: Long,
         limiter: SmartRateLimiter
     ) {
+        if (isDailyQuotaError(responseString)) {
+            throw GeminiException(
+                SummarizationErrorType.QUOTA_EXCEEDED,
+                "Daily/zero quota limit reached: ${responseString.take(200)}"
+            )
+        }
+
+        if (attempt >= maxRetries) {
+            throw GeminiException(
+                SummarizationErrorType.QUOTA_EXCEEDED,
+                "Rate/quota limit exceeded after ${attempt + 1} attempts: ${responseString.take(200)}"
+            )
+        }
+
+        val waitTime = extractRetryTimeMs(responseString)
+        if (waitTime > MAX_429_RETRY_WAIT_MS) {
+            throw GeminiException(
+                SummarizationErrorType.QUOTA_EXCEEDED,
+                "Quota retry delay too long (${waitTime}ms): ${responseString.take(200)}"
+            )
+        }
+
         limiter.penalize()
 
-        val waitTime = extractRetryTime(responseString)
-
-        if (waitTime > 0) {
-            delay((waitTime + 1000L).milliseconds)
+        val delayMs = if (waitTime > 0) {
+            waitTime + 1000L
         } else {
             val exponentialMultiplier = 2.0.pow(attempt.toDouble()).toLong()
-            val calcDelay = basePenaltyMs * exponentialMultiplier
-            delay(calcDelay.milliseconds)
+            (basePenaltyMs * exponentialMultiplier).coerceAtMost(MAX_429_RETRY_WAIT_MS)
         }
-
-        if (attempt > maxRetries) {
-            throw GeminiException(SummarizationErrorType.QUOTA_EXCEEDED, "Daily quota limit reached (empirical timeout)")
-        }
-    }
-
-    private fun extractRetryTime(message: String): Long {
-        val regex = """(\d+(?:\.\d+)?)s""".toRegex()
-        val match = regex.find(message)
-        return match?.groupValues?.get(1)?.let { numStr ->
-            try {
-                val seconds = numStr.toDouble()
-                (seconds * 1000).toLong()
-            } catch (_: Exception) {
-                0L
-            }
-        } ?: 0L
+        delay(delayMs.milliseconds)
     }
 
     fun safeParseJsonArray(str: String): Pair<JSONArray, Boolean> = Companion.safeParseJsonArray(str)
@@ -499,16 +806,64 @@ class LLMClient(
     fun safeParseJsonObject(str: String): JSONObject? = Companion.safeParseJsonObject(str)
 
     companion object {
+        private const val MAX_429_RETRY_WAIT_MS = 65_000L
+        private val ZERO_LIMIT_REGEX = Regex(
+            """\blimit\s*:\s*0\b|"quotavalue"\s*:\s*"?0"?""",
+            RegexOption.IGNORE_CASE
+        )
+        private val RETRY_DELAY_REGEX = Regex(
+            """(?:retry\s+in|retrydelay["']?\s*:\s*["']?)\s*(\d+(?:\.\d+)?)s\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val FALLBACK_SECONDS_REGEX = Regex("""\b(\d+(?:\.\d+)?)s\b""")
+
         internal fun isHighDemandError(status: Int, responseBody: String): Boolean {
             return status == 503 && (responseBody.contains("high demand", ignoreCase = true) ||
                     responseBody.contains("overloaded", ignoreCase = true))
         }
 
-        private fun resolveModelDisplayName(modelId: String): String {
-            return RemoteConfigManager.current.enabledModelOptions()
-                .firstOrNull { it.id == modelId }?.displayName
+        internal fun isDailyQuotaError(responseBody: String): Boolean {
+            if (responseBody.isBlank()) return false
+            val lower = responseBody.lowercase()
+            if (lower.contains("per day") ||
+                lower.contains("perday") ||
+                lower.contains("per_day") ||
+                lower.contains("daily limit") ||
+                lower.contains("daily quota")
+            ) {
+                return true
+            }
+            return ZERO_LIMIT_REGEX.containsMatchIn(lower)
+        }
+
+        internal fun extractRetryTimeMs(message: String): Long {
+            val match = RETRY_DELAY_REGEX.find(message) ?: FALLBACK_SECONDS_REGEX.find(message)
+            return match?.groupValues?.get(1)?.let { numStr ->
+                try {
+                    (numStr.toDouble() * 1000).toLong().coerceAtLeast(0L)
+                } catch (_: Exception) {
+                    0L
+                }
+            } ?: 0L
+        }
+
+        private fun resolveModelDisplayName(
+            modelId: String,
+            remoteConfig: RemoteConfig = RemoteConfigManager.current
+        ): String {
+            return remoteConfig.models
+                .firstOrNull { it.id == modelId }
+                ?.displayName
+                ?.takeIf { it.isNotBlank() }
                 ?: GeminiModelOption.entries.firstOrNull { it.apiModelName == modelId }?.displayedName
                 ?: modelId
+        }
+
+        internal fun isGeoBlockedError(responseBody: String): Boolean {
+            if (responseBody.isBlank()) return false
+            val lower = responseBody.lowercase()
+            return lower.contains("location is not supported") ||
+                lower.contains("user location is not supported")
         }
 
         fun safeParseJsonArray(str: String): Pair<JSONArray, Boolean> {
@@ -587,12 +942,13 @@ class LLMClient(
             }
             return -1
         }
-        private val THINKING_LEVEL_DESC = listOf("XHIGH", "HIGH", "MEDIUM", "LOW", "MINIMAL")
+        private val DEFAULT_THINKING_SCALE = listOf("off", "minimal", "low", "medium", "high", "xhigh")
 
         internal fun resolveThinkingConfig(level: String?): ThinkingConfig? {
             val normalized = level?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
             return when (normalized) {
-                "off", "none", "disabled" -> null
+                "off" -> ThinkingConfig(thinkingBudget = 0)
+                "none", "disabled" -> null
                 else -> ThinkingConfig(thinkingLevel = normalized.uppercase())
             }
         }
@@ -613,7 +969,7 @@ class LLMClient(
                 lower.contains("thinking mode is not enabled")
         }
 
-        internal fun isThinkingConfigUnsupportedError(responseBody: String): Boolean {
+        internal fun isThinkingFieldUnsupportedError(responseBody: String): Boolean {
             if (!isThinkingConfigError(responseBody)) return false
             val lower = responseBody.lowercase()
             return lower.contains("unknown name") ||
@@ -621,45 +977,64 @@ class LLMClient(
                 lower.contains("unrecognized") ||
                 lower.contains("thinking is not supported") ||
                 lower.contains("does not support thinking") ||
-                lower.contains("thinking mode is not enabled") ||
-                lower.contains("not supported for this model") ||
                 lower.contains("unsupported field")
         }
 
+        internal fun isThinkingConfigUnsupportedError(responseBody: String): Boolean {
+            if (!isThinkingConfigError(responseBody)) return false
+            val lower = responseBody.lowercase()
+            return isThinkingFieldUnsupportedError(responseBody) ||
+                lower.contains("thinking mode is not enabled") ||
+                lower.contains("not supported for this model")
+        }
+
         internal fun nextFallbackThinkingConfig(
-            failed: ThinkingConfig?,
+            requested: ThinkingConfig?,
             supportedLevels: List<String> = emptyList(),
             tried: Set<ThinkingConfig?> = emptySet()
         ): ThinkingConfig? {
-            if (failed == null) return null
-            val currentLevel = failed.thinkingLevel?.trim()?.uppercase()
-            val candidates = buildList {
-                val serverDesc = supportedLevels
-                    .map { it.trim().uppercase() }
-                    .filter { it.isNotEmpty() && it != "OFF" && it != "NONE" && it != "DISABLED" }
-                    .distinct()
-                    .sortedBy { lvl ->
-                        val idx = THINKING_LEVEL_DESC.indexOf(lvl)
-                        if (idx == -1) THINKING_LEVEL_DESC.size else idx
+            if (requested == null) return null
+            val requestedLevel = when {
+                requested.thinkingBudget == 0 -> "off"
+                else -> requested.thinkingLevel?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            } ?: return null
+
+            val scale = supportedLevels
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .ifEmpty { DEFAULT_THINKING_SCALE }
+
+            val selectedIdx = scale.indexOf(requestedLevel)
+            val candidateLevels = buildList {
+                if (selectedIdx >= 0) {
+                    for (i in (selectedIdx - 1) downTo 0) {
+                        add(scale[i])
                     }
-
-                val currentIdx = currentLevel?.let { THINKING_LEVEL_DESC.indexOf(it) } ?: -1
-                if (currentIdx >= 0) {
-                    addAll(serverDesc.filter { lvl ->
-                        val idx = THINKING_LEVEL_DESC.indexOf(lvl)
-                        idx > currentIdx
-                    })
-                    addAll(THINKING_LEVEL_DESC.drop(currentIdx + 1))
+                    if (selectedIdx + 1 < scale.size) {
+                        add(scale[selectedIdx + 1])
+                    }
                 } else {
-                    addAll(serverDesc)
-                    addAll(THINKING_LEVEL_DESC)
+                    val reqRank = DEFAULT_THINKING_SCALE.indexOf(requestedLevel)
+                    if (reqRank >= 0) {
+                        val rankedScale = scale.map { lvl -> lvl to DEFAULT_THINKING_SCALE.indexOf(lvl) }
+                        val lower = rankedScale
+                            .filter { (_, rank) -> rank in 0 until reqRank }
+                            .sortedByDescending { it.second }
+                            .map { it.first }
+                        addAll(lower)
+                        val nextHigher = rankedScale
+                            .filter { (_, rank) -> rank > reqRank }
+                            .minByOrNull { it.second }
+                            ?.first
+                        if (nextHigher != null) add(nextHigher)
+                    }
                 }
-                add("LOW")
-            }.distinct()
+            }
 
-            for (candidate in candidates) {
-                val config = ThinkingConfig(thinkingLevel = candidate)
-                if (config != failed && config !in tried) {
+            for (candidate in candidateLevels) {
+                val config = resolveThinkingConfig(candidate) ?: continue
+                if (config != requested && config !in tried) {
                     return config
                 }
             }

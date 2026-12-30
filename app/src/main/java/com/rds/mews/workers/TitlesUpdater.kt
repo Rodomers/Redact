@@ -9,6 +9,7 @@ import com.rds.mews.localcore.TitlesPeriod
 import com.rds.mews.localcore.TooltipOptions
 import com.rds.mews.localcore.UpdatingState
 import com.rds.mews.repositories.MewsRepository
+import com.rds.mews.settings_manager.GeminiException
 import com.rds.mews.settings_manager.SummarizationErrorType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -89,7 +90,12 @@ class TitlesUpdater() {
                         adaptive = MewsRepository.titlesPeriod.first() == TitlesPeriod.ADAPTIVE
                     )
 
-                    if (finalResult is SummarizationResult.Success) break
+                    if (finalResult is SummarizationResult.Success ||
+                        (finalResult is SummarizationResult.Failure &&
+                            (finalResult.type == SummarizationErrorType.NO_NEWS_TO_ANALYZE ||
+                                (finalResult.cause as? GeminiException)?.abortWave == true ||
+                                llmClient.getAvailableKeys().isEmpty()))
+                    ) break
                     iter++
                 }
 

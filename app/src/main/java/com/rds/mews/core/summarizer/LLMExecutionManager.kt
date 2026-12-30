@@ -4,10 +4,12 @@ import com.rds.mews.core.config.RemoteConfigManager
 import com.rds.mews.settings_manager.GeminiException
 import com.rds.mews.settings_manager.SummarizationErrorType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 
 class LLMExecutionManager(
     private val llmClient: LLMClient,
@@ -35,10 +37,12 @@ class LLMExecutionManager(
         while (remainingItems.isNotEmpty()) {
             val activeKeys = llmClient.getAvailableKeys()
             if (activeKeys.isEmpty()) {
-                val fatalError = lastFatalKeyException ?: GeminiException(
-                    SummarizationErrorType.QUOTA_EXCEEDED,
-                    "All configured API keys exhausted or invalid"
-                )
+                val fatalError = lastFatalKeyException
+                    ?: llmClient.getLastExhaustionException()
+                    ?: GeminiException(
+                        SummarizationErrorType.QUOTA_EXCEEDED,
+                        "All configured API keys exhausted or invalid"
+                    )
                 onBatchFailure?.invoke(remainingItems.toList(), fatalError)
                 remainingItems.clear()
                 throw fatalError
@@ -61,6 +65,15 @@ class LLMExecutionManager(
             batches.forEach { queue.addLast(PendingBatch(it, 3)) }
 
             var abortWaveException: GeminiException? = null
+            var inFlightCount = 0
+            var stateChanged = CompletableDeferred<Unit>()
+
+            fun notifyStateChangedLocked() {
+                val currentSignal = stateChanged
+                stateChanged = CompletableDeferred()
+                currentSignal.complete(Unit)
+            }
+
             val refCharLength = RemoteConfigManager.current.summarizer.batchReferenceCharLength
             val splitRatio = RemoteConfigManager.current.summarizer.executionSplitRatio
 
@@ -68,11 +81,24 @@ class LLMExecutionManager(
                 for (workerKey in activeKeys) {
                     launch {
                         while (true) {
-                            val current = stateMutex.withLock {
-                                if (abortWaveException != null || queue.isEmpty()) null
-                                else queue.removeFirst()
-                            } ?: break
+                            var acquiredBatch: PendingBatch<T>? = null
+                            while (acquiredBatch == null) {
+                                val waitSignal = stateMutex.withLock {
+                                    when {
+                                        abortWaveException != null -> return@launch
+                                        queue.isNotEmpty() -> {
+                                            acquiredBatch = queue.removeFirst()
+                                            inFlightCount++
+                                            null
+                                        }
+                                        inFlightCount == 0 -> return@launch
+                                        else -> stateChanged
+                                    }
+                                }
+                                waitSignal?.await()
+                            }
 
+                            val current = acquiredBatch
                             val batch = current.data
                             val workerModelId = llmClient.getModelForKey(workerKey)
                             val kSafeTokens = batch.firstOrNull()?.let { textExtractor(it).length > refCharLength } ?: false
@@ -84,6 +110,7 @@ class LLMExecutionManager(
                                 val parsedResult = responseParser(response, batch)
 
                                 stateMutex.withLock {
+                                    inFlightCount--
                                     results.add(parsedResult)
                                     batchController.onBatchSuccess(workerModelId, isProbe, batchMode, kSafeTokens)
 
@@ -91,11 +118,16 @@ class LLMExecutionManager(
                                     remainingItems.removeAll { item -> idExtractor(item) in processedIds }
 
                                     onBatchSuccess?.invoke(batch, remainingItems.toList(), parsedResult)
+                                    notifyStateChangedLocked()
                                 }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: GeminiException) {
-                                val isFatal = e.errorType in listOf(
+                                val modelTripped = (
+                                    e.errorType == SummarizationErrorType.NETWORK_TIMEOUT ||
+                                        e.errorType == SummarizationErrorType.UNKNOWN_ERROR
+                                    ) && llmClient.isModelUnavailableForKey(workerKey, workerModelId)
+                                val isFatal = e.abortWave || modelTripped || e.errorType in listOf(
                                     SummarizationErrorType.QUOTA_EXCEEDED,
                                     SummarizationErrorType.HIGH_DEMAND,
                                     SummarizationErrorType.API_KEY_INVALID,
@@ -105,40 +137,61 @@ class LLMExecutionManager(
                                 )
 
                                 if (isFatal) {
-                                    when (e.errorType) {
-                                        SummarizationErrorType.QUOTA_EXCEEDED,
-                                        SummarizationErrorType.HIGH_DEMAND -> {
-                                            stateMutex.withLock {
-                                                val switched = llmClient.switchToFallbackModel(workerKey)
+                                    when {
+                                        !e.abortWave && (
+                                            modelTripped ||
+                                                e.errorType == SummarizationErrorType.QUOTA_EXCEEDED ||
+                                                e.errorType == SummarizationErrorType.HIGH_DEMAND
+                                            ) -> {
+                                            val switched = stateMutex.withLock {
+                                                inFlightCount--
+                                                val didSwitch = llmClient.switchToFallbackModel(
+                                                    workerKey,
+                                                    e.errorType,
+                                                    expectedModel = workerModelId
+                                                )
                                                 queue.addFirst(current)
-                                                if (!switched) {
-                                                    llmClient.markKeyExhausted(workerKey)
+                                                if (!didSwitch) {
+                                                    llmClient.markKeyExhausted(workerKey, e)
                                                     lastFatalKeyException = e
-                                                    return@launch
                                                 }
+                                                notifyStateChangedLocked()
+                                                didSwitch
                                             }
+                                            if (!switched) return@launch
+                                            yield()
                                         }
-                                        SummarizationErrorType.API_KEY_INVALID -> {
+                                        !e.abortWave && (
+                                            e.errorType == SummarizationErrorType.API_KEY_INVALID ||
+                                                e.errorType == SummarizationErrorType.NO_NETWORK
+                                            ) -> {
                                             stateMutex.withLock {
+                                                inFlightCount--
                                                 queue.addFirst(current)
-                                                llmClient.markKeyExhausted(workerKey)
+                                                llmClient.markKeyExhausted(workerKey, e)
                                                 lastFatalKeyException = e
+                                                notifyStateChangedLocked()
                                                 return@launch
                                             }
                                         }
                                         else -> {
                                             stateMutex.withLock {
+                                                inFlightCount--
                                                 if (abortWaveException == null) {
                                                     abortWaveException = e
                                                 }
                                                 queue.addFirst(current)
+                                                notifyStateChangedLocked()
                                                 return@launch
                                             }
                                         }
                                     }
                                 } else {
                                     stateMutex.withLock {
-                                        batchController.onBatchFailure(workerModelId, isProbe, batchMode, kSafeTokens)
+                                        inFlightCount--
+                                        if (e.errorType != SummarizationErrorType.NETWORK_TIMEOUT) {
+                                            batchController.onBatchFailure(workerModelId, isProbe, batchMode, kSafeTokens)
+                                        }
 
                                         if (current.attemptsLeft > 1) {
                                             if (batch.size > 1) {
@@ -155,7 +208,9 @@ class LLMExecutionManager(
                                             val failedIds = batch.map(idExtractor).toSet()
                                             remainingItems.removeAll { item -> idExtractor(item) in failedIds }
                                         }
+                                        notifyStateChangedLocked()
                                     }
+                                    yield()
                                 }
                             }
                         }
@@ -172,10 +227,12 @@ class LLMExecutionManager(
             }
 
             if (queue.isNotEmpty() && llmClient.getAvailableKeys().isEmpty()) {
-                val fatalError = lastFatalKeyException ?: GeminiException(
-                    SummarizationErrorType.QUOTA_EXCEEDED,
-                    "All API keys failed during batch execution"
-                )
+                val fatalError = lastFatalKeyException
+                    ?: llmClient.getLastExhaustionException()
+                    ?: GeminiException(
+                        SummarizationErrorType.QUOTA_EXCEEDED,
+                        "All API keys failed during batch execution"
+                    )
                 val unprocessed = queue.flatMap { it.data }
                 onBatchFailure?.invoke(unprocessed, fatalError)
                 val failedIds = unprocessed.map(idExtractor).toSet()

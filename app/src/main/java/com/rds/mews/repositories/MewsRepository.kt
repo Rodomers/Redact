@@ -11,6 +11,7 @@ import com.rds.mews.R
 import com.rds.mews.core.GatewayHealthStatus
 import com.rds.mews.core.MewsImageLoaderFactory
 import com.rds.mews.core.NetworkMonitor
+import com.rds.mews.core.SharedHttpClient
 import com.rds.mews.core.config.ConcurrencyLimits
 import com.rds.mews.core.config.DynamicModelBatchConfig
 import com.rds.mews.core.config.LlmModelOption
@@ -167,8 +168,8 @@ object MewsRepository {
     private val TooltipOptions.isNetworkStatus: Boolean
         get() = this is TooltipOptions.IsOffline || this is TooltipOptions.IsOnline
 
-    private val TooltipOptions.isModelHighDemand: Boolean
-        get() = this is TooltipOptions.ModelHighDemand
+    private val TooltipOptions.isModelNotice: Boolean
+        get() = this is TooltipOptions.ModelHighDemand || this is TooltipOptions.ModelQuotaExceeded
 
     const val CURRENT_THEME = "current_theme"
     const val IS_MONET = "is_monet"
@@ -372,8 +373,16 @@ object MewsRepository {
 
         isOnline.onEach { state ->
             when (state) {
-                true -> if (_previousIsOnline != null) setTooltipState(TooltipOptions.IsOnline)
-                false -> setTooltipState(TooltipOptions.IsOffline)
+                true -> {
+                    if (_previousIsOnline != null) setTooltipState(TooltipOptions.IsOnline)
+                    MewsRepository.externalScope.launch(Dispatchers.IO) {
+                        SharedHttpClient.probeGatewayIpFamily()
+                    }
+                }
+                false -> {
+                    SharedHttpClient.resetPreferredIpFamily()
+                    setTooltipState(TooltipOptions.IsOffline)
+                }
                 null -> {}
             }
             _previousIsOnline = isOnline.value
@@ -1141,7 +1150,7 @@ object MewsRepository {
             val existingIndex = when {
                 value.isNetworkStatus -> currentList.indexOfFirst { it.isNetworkStatus }
                 value.isServerError -> currentList.indexOfFirst { it.isServerError }
-                value.isModelHighDemand -> currentList.indexOfFirst { it.isModelHighDemand }
+                value.isModelNotice -> currentList.indexOfFirst { it == value }
                 else -> -1
             }
 
@@ -1153,8 +1162,8 @@ object MewsRepository {
                 currentList.removeAll { it.isNetworkStatus }
             }
 
-            if (value.isModelHighDemand) {
-                currentList.removeAll { it.isModelHighDemand }
+            if (value.isModelNotice) {
+                currentList.removeAll { it == value }
             }
 
             if (existingIndex >= 0) {
@@ -1201,13 +1210,6 @@ object MewsRepository {
     fun saveLastError(failure: SummarizationResult.Failure) {
         if (failure.type == SummarizationErrorType.JOB_CANCELLED && _stoppedManually.value) {
             _stoppedManually.value = false
-        } else if (failure.type == SummarizationErrorType.HIGH_DEMAND) {
-            val displayModel = try {
-                selectedLlmModel.value.displayName
-            } catch (_: Exception) {
-                "Gemini"
-            }
-            setTooltipState(TooltipOptions.ModelHighDemand(displayModel))
         } else {
             externalScope.launch { settingsManager.saveLastError(failure) }
         }
@@ -1448,7 +1450,7 @@ object MewsRepository {
         } else emptyList()
 
         val websiteHttpClient = if (websiteLinks.isNotEmpty()) {
-            com.rds.mews.core.SharedHttpClient.createInstance()
+            SharedHttpClient.createInstance()
         } else null
 
         val websiteDeferreds = if (websiteLinks.isNotEmpty() && websiteHttpClient != null) {

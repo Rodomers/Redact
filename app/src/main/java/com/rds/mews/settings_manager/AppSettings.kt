@@ -41,7 +41,11 @@ enum class SummarizationErrorType {
     UNKNOWN_ERROR
 }
 
-class GeminiException(val errorType: SummarizationErrorType, message: String? = null) : Exception(message)
+class GeminiException(
+    val errorType: SummarizationErrorType,
+    message: String? = null,
+    val abortWave: Boolean = false
+) : Exception(message)
 
 @Serializable
 data class SavedError(

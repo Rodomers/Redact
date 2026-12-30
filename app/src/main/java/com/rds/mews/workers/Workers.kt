@@ -73,7 +73,7 @@ class ParserWorker(
     override suspend fun doWork(): Result {
         if (!MewsRepository.isInitialized) return Result.retry()
         RemoteConfigManager.refresh(force = false)
-        MewsRepository.checkServersHealth()
+        val gatewayHealth = MewsRepository.checkGatewayHealthStatus()
 
         return try {
             withContext(Dispatchers.IO) {
@@ -94,7 +94,7 @@ class ParserWorker(
                             .map { source ->
                                 async(Dispatchers.IO) {
                                     semaphore.withPermit {
-                                        processSource(source, minifluxClient)
+                                        processSource(source, minifluxClient, gatewayHealth.isMinifluxHealthy)
                                     }
                                 }
                             }.awaitAll()
@@ -122,12 +122,13 @@ class ParserWorker(
 
     private suspend fun processSource(
         source: SourceEntity,
-        minifluxClient: MinifluxClient
+        minifluxClient: MinifluxClient,
+        isMinifluxHealthy: Boolean
     ) {
         try {
             val ttlMs = RemoteConfigManager.current.parser.messageTtlSec * 1000L
             val cursorTimeMs = maxOf(source.lastSyncTime, System.currentTimeMillis() - ttlMs)
-            val entries = fetchEntriesWithFallback(source, cursorTimeMs, minifluxClient)
+            val entries = fetchEntriesWithFallback(source, cursorTimeMs, minifluxClient, isMinifluxHealthy)
 
             if (entries.isEmpty()) {
                 MewsRepository.resetErrorCount(source.id)
@@ -344,9 +345,10 @@ class ParserWorker(
     private suspend fun fetchEntriesWithFallback(
         source: SourceEntity,
         cursorTimeMs: Long,
-        minifluxClient: MinifluxClient
+        minifluxClient: MinifluxClient,
+        isMinifluxHealthy: Boolean
     ): List<MinifluxEntry> {
-        if (minifluxClient.isConfigured) {
+        if (isMinifluxHealthy && minifluxClient.isConfigured) {
             try {
                 val syncLimit = RemoteConfigManager.current.parser.syncLimit
                 val entries = minifluxClient.syncEntries(source.feedUrl, cursorTimeMs, limit = syncLimit, autoCreate = true)

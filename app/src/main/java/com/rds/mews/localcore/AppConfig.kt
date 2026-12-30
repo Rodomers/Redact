@@ -271,6 +271,14 @@ sealed class TooltipOptions(val id: Int, val duration: Long) {
     @Serializable
     @SerialName("MODEL_HIGH_DEMAND")
     data class ModelHighDemand(
-        val modelName: String
+        val modelName: String,
+        val keyNumber: Int? = null
     ) : TooltipOptions(9, 3000)
+
+    @Serializable
+    @SerialName("MODEL_QUOTA_EXCEEDED")
+    data class ModelQuotaExceeded(
+        val modelName: String,
+        val keyNumber: Int? = null
+    ) : TooltipOptions(10, 3000)
 }

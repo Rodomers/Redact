@@ -20,6 +20,9 @@
     <string name="tooltip_server_unavailable">Everything is fine, but server is unavailable…</string>
     <string name="tooltip_server_feed_lag">Server feed for \"%s\" is not updating…</string>
     <string name="tooltip_model_high_demand">Model \"%s\" is unavailable (high demand) and is not currently used.</string>
+    <string name="tooltip_model_high_demand_key">Key #%1$d dropped from \"%2$s\" due to high demand.</string>
+    <string name="tooltip_model_quota_exceeded">Model \"%s\" quota exceeded and is not currently used.</string>
+    <string name="tooltip_model_quota_exceeded_key">Key #%1$d dropped from \"%2$s\": quota exceeded.</string>
 
     <string name="source_type_telegram">Telegram</string>
     <string name="source_type_rss">Sites and RSS-feeds</string>

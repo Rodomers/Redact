@@ -55,6 +55,13 @@ class RssFetcher {
             timeZone = TimeZone.getTimeZone("UTC")
         }
 
+        var hasRefreshedTelegramProbe = false
+        suspend fun isTelegramReachableNow(): Boolean {
+            val force = !hasRefreshedTelegramProbe
+            hasRefreshedTelegramProbe = true
+            return TelegramRssClient.isTelegramDirectlyReachable(forceRefresh = force)
+        }
+
         for (source in sourceList) {
             val isTelegram = SourceType.fromId(source.sourceType) == SourceType.TELEGRAM
             var processedSuccessfully = false
@@ -108,7 +115,7 @@ class RssFetcher {
                         minifluxProcessed = true
                     }
 
-                    if (isTelegram && remoteCfg.flags.auditEnabled) {
+                    if (isTelegram && remoteCfg.flags.auditEnabled && isTelegramReachableNow()) {
                         try {
                             val synced = TelegramRssClient().auditAndSyncFeed(source, minifluxClient, source.lastSyncTime)
                             if (synced) minifluxProcessed = true
@@ -198,6 +205,7 @@ class RssFetcher {
             if (!processedSuccessfully) {
                 try {
                     if (isTelegram) {
+                        if (!isTelegramReachableNow()) continue
                         val fallbackEntries = TelegramRssClient().buildRss(source.feedUrl, source.id, source.lastSyncTime)
                         if (fallbackEntries.isNotEmpty()) {
                             for (entry in fallbackEntries) {
@@ -351,6 +359,9 @@ class RssFetcher {
 
         } catch (e: Exception) {
             if (SourceType.fromId(source.sourceType) == SourceType.TELEGRAM) {
+                if (!TelegramRssClient.isTelegramDirectlyReachable()) {
+                    return emptyList()
+                }
                 val syncCutoff = if (cursorTimeMs > 0L) cursorTimeMs else source.lastSyncTime
                 val fallbackEntries = TelegramRssClient().buildRss(source.feedUrl, source.id, syncCutoff)
                 return fallbackEntries.filter { entry ->
@@ -528,6 +539,11 @@ object HtmlExtractorFallback {
         url: String,
         httpClient: SharedHttpClient.JdkClient
     ): ExtractedPage? {
+        val isTelegramUrl = TelegramRssClient.isTelegramUrl(url)
+        if (isTelegramUrl && !TelegramRssClient.isTelegramDirectlyReachable()) {
+            return null
+        }
+
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val isMetered = cm.isActiveNetworkMetered
 
@@ -541,6 +557,9 @@ object HtmlExtractorFallback {
 
             val response = httpClient.request("GET", url, null, headers)
             if (response.status !in 200..299 || response.body.isBlank()) {
+                if (isTelegramUrl && TelegramRssClient.isUnreachableError(response.error)) {
+                    TelegramRssClient.markUnreachable()
+                }
                 return null
             }
 

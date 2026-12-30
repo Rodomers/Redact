@@ -22,11 +22,11 @@ enum class BatchMode {
     }
 }
 
-class BatchController {
+open class BatchController {
     private var consecutiveFailures: Int = 0
     private var successfulBatchesCount: Int = 0
 
-    fun <T> buildBatches(
+    open fun <T> buildBatches(
         items: List<T>,
         modelId: String,
         isProbeFlag: Boolean = false,
@@ -118,7 +118,7 @@ class BatchController {
     }
 
     @Synchronized
-    fun onBatchSuccess(modelId: String, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean) {
+    open fun onBatchSuccess(modelId: String, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean) {
         val additional = if (isProbe) 0.15 else 0.02
         val maxK = RemoteConfigManager.current.summarizer.batchMaxK
 
@@ -151,7 +151,7 @@ class BatchController {
     }
 
     @Synchronized
-    fun onBatchFailure(modelId: String, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean, savedRatio: Double = 0.0) {
+    open fun onBatchFailure(modelId: String, isProbe: Boolean, batchMode: BatchMode, kSafeTokens: Boolean, savedRatio: Double = 0.0) {
         if (isProbe) return
 
         val minK = RemoteConfigManager.current.summarizer.batchMinK
@@ -189,7 +189,7 @@ class BatchController {
     }
 
     @Synchronized
-    fun shouldProbe(): Boolean {
+    open fun shouldProbe(): Boolean {
         return successfulBatchesCount > 0 && successfulBatchesCount % 15 == 0
     }
 }
